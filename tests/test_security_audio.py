@@ -33,3 +33,21 @@ def test_out_of_context_refusal_and_masking():
     assert response["answer"] == "Je ne sais pas d'après les documents de la clinique."
     masked=mask_text("Appelez 0600000000 le 1990-01-01")
     assert "0600000000" not in masked and "1990-01-01" not in masked
+
+def test_document_sources_keep_only_close_matches():
+    class FakeRetriever:
+        def search(self, query, role, top_k):
+            return [
+                {"text":"cardiologie 350 dirhams","file":"tarifs.md","section":"Consultations","score":0.90,"access":"public"},
+                {"text":"cardiologie tarif PDF","file":"tarifs.pdf","section":"Tarifs","score":0.86,"access":"public"},
+                {"text":"documents identité","file":"faq.md","section":"Accueil","score":0.55,"access":"public"},
+            ]
+    class FakeLLM:
+        def chat(self, messages): return {"message":{"content":"Le tarif est de 350 dirhams."}}
+    result=search_documents({"role":"patient"},"tarif cardiologie",FakeRetriever(),FakeLLM())
+    assert result["sources"] == ["[tarifs.md, Consultations]", "[tarifs.pdf, Tarifs]"]
+    class InvalidCitationLLM:
+        def chat(self, messages): return {"message":{"content":"Le tarif est de 350 dirhams [fichier, Tarification]."}}
+    result=search_documents({"role":"patient"},"tarif cardiologie",FakeRetriever(),InvalidCitationLLM())
+    assert "[fichier, Tarification]" not in result["answer"]
+    assert "[tarifs.md, Consultations]" in result["answer"]
