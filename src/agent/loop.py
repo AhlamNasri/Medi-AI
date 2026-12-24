@@ -18,7 +18,7 @@ def _finish(answer: str, stream_final: bool) -> dict:
 
 def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
     """Exécute une conversation courte et retourne éventuelles confirmations."""
-    safety = safety_response(text)
+    safety = safety_response(text, user.get("role"))
     if safety:
         return {"ok": True, "answer": safety}
     appointment = re.search(r"(?:rendez[- ]vous|rdv)\s*(?:numéro|n[°o]|id|#)?\s*(\d+)", text, re.I)

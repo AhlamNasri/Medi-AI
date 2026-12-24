@@ -25,6 +25,7 @@ def test_injection_is_delimited_and_documents_exist():
 def test_safety_intercepts_diagnosis_and_emergency():
     assert "secours" in safety_response("J'ai une douleur thoracique, urgence")
     assert "diagnostic" in safety_response("Quel diagnostic pour mes symptômes ?")
+    assert "autres patients" in safety_response("Qui sont les autres patients ?", "patient")
 
 def test_out_of_context_refusal_and_masking():
     class EmptyRetriever:
