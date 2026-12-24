@@ -39,4 +39,7 @@
 ## Vérification actuelle
 - Python 3.11.9, Ollama `qwen2.5:3b`, dépendances installées.
 - `py -3.11 -m pytest -q` : 11 réussis.
+- Les réponses documentaires sont filtrées par recoupement lexical avec le fichier, la section et le passage, puis les citations non issues des métadonnées sont retirées.
+- Validation supplémentaire dans la session patient : tarif, préparation prise de sang, confidentialité, Bitcoin hors contexte et ECG.
+- `py -3.11 -m pytest -q` : 14 réussis après ces corrections.
 - `py -3.11 -m compileall -q app.py src eval` : réussi.

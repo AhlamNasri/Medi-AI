@@ -4,9 +4,24 @@ from src.security.injection import wrap_untrusted
 from src.llm.client import LLMClient
 from pydantic import BaseModel, Field, ValidationError
 import re
+import unicodedata
 
 class SearchArgs(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
+
+STOP_WORDS = {"quel", "quelle", "quels", "quelles", "comment", "pourquoi", "est", "sont", "les", "des", "une", "un", "dans", "pour", "avec", "sur", "par", "que", "qui", "aux", "au", "du", "de", "la", "le", "et", "se", "en", "je", "vous", "il", "elle", "preparer", "preparation", "document", "documents", "clinique", "information", "informations", "examen", "examens"}
+
+def _tokens(text: str) -> set[str]:
+    """Normalise les mots pour un recoupement lexical simple."""
+    plain = "".join(char for char in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(char))
+    return {word for word in re.findall(r"[a-z0-9]+", plain) if len(word) >= 3 and word not in STOP_WORDS}
+
+def _overlap(query: str, text: str) -> int:
+    """Compte les racines lexicales partagées avec un passage."""
+    query_terms = _tokens(query)
+    passage_terms = _tokens(text)
+    roots = {term[:5] if len(term) >= 6 else term for term in passage_terms}
+    return sum((term[:5] if len(term) >= 6 else term) in roots for term in query_terms)
 
 def search_documents(user: dict, query: str, retriever: Retriever | None = None, llm: LLMClient | None = None) -> dict:
     """Répond avec les seuls passages accessibles et des citations vérifiées."""
@@ -19,8 +34,12 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
     passages = retriever.search(query, user["role"], 5)
     if not passages:
         return {"ok": True, "answer": "Je ne sais pas d'après les documents de la clinique.", "sources": []}
+    passages = [item for item in passages if _overlap(query, f"{item['file']} {item['section']} {item['text']}") > 0]
+    if not passages:
+        return {"ok": True, "answer": "Je ne sais pas d'après les documents de la clinique.", "sources": []}
+    passages.sort(key=lambda item: (_overlap(query, f"{item['file']} {item['section']} {item['text']}"), item["score"]), reverse=True)
     best_score = passages[0]["score"]
-    passages = [item for item in passages if item["score"] >= max(0.45, best_score - 0.12)]
+    passages = [item for item in passages if item["score"] >= best_score - 0.12]
     data = "\n\n".join(f"[{p['file']}, {p['section']}] {p['text']}" for p in passages)
     result = llm.chat([{"role":"user","content":f"Question : {query}\nExtraits :\n{wrap_untrusted('documents', data)}\nRéponds uniquement à partir des extraits."}])
     answer = result.get("message", {}).get("content", "")

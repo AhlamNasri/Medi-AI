@@ -46,9 +46,16 @@ def test_document_sources_keep_only_close_matches():
     class FakeLLM:
         def chat(self, messages): return {"message":{"content":"Le tarif est de 350 dirhams."}}
     result=search_documents({"role":"patient"},"tarif cardiologie",FakeRetriever(),FakeLLM())
-    assert result["sources"] == ["[tarifs.md, Consultations]", "[tarifs.pdf, Tarifs]"]
+    assert set(result["sources"]) == {"[tarifs.md, Consultations]", "[tarifs.pdf, Tarifs]"}
     class InvalidCitationLLM:
         def chat(self, messages): return {"message":{"content":"Le tarif est de 350 dirhams [fichier, Tarification]."}}
     result=search_documents({"role":"patient"},"tarif cardiologie",FakeRetriever(),InvalidCitationLLM())
     assert "[fichier, Tarification]" not in result["answer"]
     assert "[tarifs.md, Consultations]" in result["answer"]
+
+def test_unrelated_semantic_passages_are_refused():
+    class SimilarButUnrelatedRetriever:
+        def search(self, query, role, top_k):
+            return [{"text":"Préparation à une prise de sang et ordonnance", "file":"preparation_prise_sang.md", "section":"À apporter", "score":0.40,"access":"public"}]
+    result=search_documents({"role":"patient"},"Comment se préparer à un ECG ?",SimilarButUnrelatedRetriever())
+    assert result["answer"] == "Je ne sais pas d'après les documents de la clinique."
