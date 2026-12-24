@@ -30,6 +30,25 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         if slot:
             from src.tools.appointments import request_change
             return request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
+    availability_request = re.search(r"\b(disponibilités|quels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)|créneaux?.{0,15}(?:disponibles|libres))\b", text, re.I)
+    if availability_request:
+        specialty = "cardiologie" if re.search(r"cardiologie", text, re.I) else "médecine générale" if re.search(r"médecine générale|médecin généraliste", text, re.I) else None
+        date_match = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
+        filters = {"specialty": specialty, "date_from": date_match.group(1) if date_match else None, "date_to": date_match.group(1) if date_match else None}
+        payload = FUNCTIONS["list_availability"](user, **filters)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
+        items=payload.get("items", [])
+        answer = "Aucun créneau libre trouvé pour ces filtres." if not items else "Créneaux libres :\n" + "\n".join(f"- {item['start_at']} — {item['full_name']} ({item['specialty']}, créneau {item['id']})" for item in items)
+        return _finish(answer, stream_final)
+    appointment_list_request = re.search(r"\b(?:liste|affiche|montre|voir|consulte|consulter).{0,20}\b(?:mes\s+)?rendez-vous\b", text, re.I)
+    if appointment_list_request:
+        payload = FUNCTIONS["list_appointments"](user)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de lire les rendez-vous."), stream_final)
+        items=payload.get("items", [])
+        answer = "Aucun rendez-vous trouvé." if not items else "Vos rendez-vous :\n" + "\n".join(f"- {item['start_at']} — {item['status']} (ID {item['id']})" for item in items)
+        return _finish(answer, stream_final)
     action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|voir mes rendez-vous|affiche mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b|\b(?:je veux|je voudrais|je souhaite).{0,35}\b(?:rendez-vous|rdv|créneau)\b", text, re.I)
     greeting = re.fullmatch(r"\s*(?:bonjour|salut|bonsoir|merci|au revoir)[!.\s]*", text, re.I)
     if not action_request and not greeting:

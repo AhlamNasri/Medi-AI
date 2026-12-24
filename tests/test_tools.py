@@ -73,6 +73,8 @@ def test_agent_tool_call_returns_database_availability(tmp_path, monkeypatch):
             return {"message":{"content":"","tool_calls":[{"function":{"name":"list_availability","arguments":{}}}]}}
     result=run_agent(patient,"Quels créneaux sont libres ?",FakeToolLLM())
     assert result["ok"] and "Créneaux libres" in result["answer"]
+    listed=run_agent(patient,"Affiche mes rendez-vous",FakeToolLLM())
+    assert listed["ok"] and "rendez-vous" in listed["answer"]
 
 def test_document_question_uses_rag_route(monkeypatch):
     import src.agent.loop as agent_loop
