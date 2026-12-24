@@ -30,8 +30,9 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         if slot:
             from src.tools.appointments import request_change
             return request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
-    action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|quels?\s+(?:sont\s+)?créneaux?\s+disponibles?|disponibilités|liste mes rendez-vous|résume le dossier|résumer le dossier)\b", text, re.I)
-    if not action_request:
+    action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b", text, re.I)
+    document_question = re.search(r"\b(tarif|prix|coût|coûte|combien|préparer|préparation|horaires|ouvert|règlement|urgence|accompagnant|paiement|consultation|cardiologie|échographie|prise de sang|examen|adresse|accès|réclamation|confidentialité|jeûne|retard|documents?)\b", text, re.I)
+    if not action_request and document_question:
         document_result=FUNCTIONS["search_documents"](user, query=text)
         if document_result.get("ok"):
             return _finish(document_result.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
