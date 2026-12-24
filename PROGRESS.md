@@ -1,7 +1,7 @@
 # Avancement
 
 ## Phase 1 — Socle
-- SQLite, schéma métier, index unique de réservation, seed relançable sur 30 jours.
+- SQLite, schéma métier, index unique de réservation, seed relançable sur 30 jours avec 3 rendez-vous et 5 dossiers fictifs.
 - Authentification scrypt et interface Streamlit de connexion.
 - Vérification : `py -3.13 -m pytest -q` — 1 test réussi.
 - Commit : `6c2bb68`.
