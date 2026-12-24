@@ -42,6 +42,10 @@ def test_changes_require_confirmation_and_check_owner(tmp_path, monkeypatch):
     with connect() as db:
         moved_id=db.execute("SELECT id FROM appointments WHERE patient_id=? AND status='active'",(pid,)).fetchone()[0]
     assert request_change(secretary,"cancel",moved_id)["ok"]
+    class NoCallLLM:
+        def chat(self, *args, **kwargs): raise AssertionError("le routage déterministe doit créer la confirmation")
+    routed=run_agent(patient,f"Annule mon rendez-vous numéro {moved_id}.",NoCallLLM())
+    assert routed["ok"] and routed["pending"]["action"] == "cancel"
 
 def test_doctor_only_record_and_role_tool_filter(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)

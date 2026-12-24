@@ -17,7 +17,8 @@
 
 ## Phase 4 — Agent
 - Boucle Ollama manuelle limitée à cinq tours ; registre filtré par rôle ; interface conversationnelle avec diffusion finale et confirmations.
-- Le modèle Ollama 3B a émis un appel `list_availability` lors d'un test direct. Une synthèse conversationnelle précédente était inexacte ; prompt et volume de résultat ont été ajustés. Vérifier encore le parcours de réservation complet dans l'interface.
+- Parcours réel Ollama : disponibilité, réservation, déplacement avec confirmation, refus d'un créneau occupé, puis annulation avec confirmation.
+- Les résultats d'agenda sont formatés depuis SQLite pour éviter les créneaux inventés par le modèle.
 
 ## Phase 5 — Audio
 - Chargement Whisper `small`, CPU/int8, téléversement audio, transcription modifiable, extraction JSON Pydantic et validation explicite avant enregistrement.
@@ -29,10 +30,10 @@
 
 ## Phase 7 — Finition
 - README, installation, comptes de test et scénario de démonstration rédigés. Serveur Streamlit lancé et vérifié HTTP 200.
-- Validation d'installation sur environnement vide non effectuée.
+- Validation d'installation sur environnement vierge non effectuée.
 
 ## Phase 8 — Bonus
-- Non démarrée : le parcours agent et le volet audio n'ont pas encore été validés de bout en bout.
+- Non démarrée : le volet audio n'a pas encore été validé de bout en bout avec une dictée fournie dans l'interface.
 
 ## Vérification actuelle
 - Python 3.11.9, Ollama `qwen2.5:3b`, dépendances installées.

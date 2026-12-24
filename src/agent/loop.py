@@ -1,16 +1,33 @@
 """Boucle manuelle de tool calling, limitée à cinq tours."""
 import json
+import re
 from src.agent.registry import FUNCTIONS, tools_for
 from src.llm.client import LLMClient
 from src.security.permissions import allowed_tools
 from src.security.injection import wrap_untrusted
 from src.security.safety import safety_response
 
+def _finish(answer: str, stream_final: bool) -> dict:
+    """Retourne une réponse factuelle, en fragments si demandé."""
+    if stream_final:
+        words=answer.split(" ")
+        return {"ok": True, "stream": iter([word + (" " if i < len(words)-1 else "") for i,word in enumerate(words)])}
+    return {"ok": True, "answer": answer}
+
 def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
     """Exécute une conversation courte et retourne éventuelles confirmations."""
     safety = safety_response(text)
     if safety:
         return {"ok": True, "answer": safety}
+    appointment = re.search(r"(?:rendez[- ]vous|rdv)\s*(?:numéro|n[°o]|id|#)?\s*(\d+)", text, re.I)
+    if appointment and re.search(r"\b(annule|annuler|supprime|cancel)\b", text, re.I):
+        from src.tools.appointments import request_change
+        return request_change(user, "cancel", int(appointment.group(1)))
+    if appointment and re.search(r"\b(déplace|déplacer|reporte|reporter)\b", text, re.I):
+        slot = re.search(r"(?:créneau|slot)\s*(?:numéro|n[°o]|id|#)?\s*(\d+)", text, re.I)
+        if slot:
+            from src.tools.appointments import request_change
+            return request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
     llm = llm or LLMClient()
     messages = [{"role":item["role"],"content":item["content"]} for item in (history or []) if item.get("role") in {"user","assistant"}]
     messages.append({"role":"user","content":text})
@@ -33,6 +50,22 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
                 else:
                     payload=FUNCTIONS[name](user, **args)
                 messages.append({"role":"tool","tool_name":name,"content":wrap_untrusted("resultat_outil",json.dumps(payload,ensure_ascii=False))})
+                if not payload.get("ok"):
+                    return _finish(payload.get("error", "L'outil a échoué."), stream_final)
+                if payload.get("pending"):
+                    return {"ok":True,"pending":payload["pending"]}
+                if name == "list_availability":
+                    items=payload.get("items", [])
+                    answer = "Aucun créneau libre trouvé pour ces filtres." if not items else "Créneaux libres :\n" + "\n".join(f"- {item['start_at']} — {item['full_name']} ({item['specialty']}, créneau {item['id']})" for item in items)
+                    return _finish(answer, stream_final)
+                if name == "list_appointments":
+                    items=payload.get("items", [])
+                    answer = "Aucun rendez-vous trouvé." if not items else "Rendez-vous :\n" + "\n".join(f"- {item['start_at']} — {item.get('full_name','')} {item['status']} (ID {item['id']})" for item in items)
+                    return _finish(answer, stream_final)
+                if name == "book_appointment":
+                    return _finish(f"Rendez-vous réservé (ID {payload['appointment_id']}).", stream_final)
+                if name == "search_documents":
+                    return _finish(payload.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
             # confirmations returned directly; only the UI can execute them.
             pending = [json.loads(m["content"].split("\n",1)[1].rsplit("\n<",1)[0]) for m in messages if m.get("role")=="tool" and '"pending"' in m.get("content","")]
             if pending: return {"ok":True,"pending":pending[-1]["pending"]}
