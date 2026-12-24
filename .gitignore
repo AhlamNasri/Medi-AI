@@ -5,4 +5,3 @@ __pycache__/
 data/*.sqlite3
 data/index/
 mlruns/
-eval/results.md
