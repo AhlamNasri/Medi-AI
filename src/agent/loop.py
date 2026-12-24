@@ -1,11 +1,13 @@
 """Boucle manuelle de tool calling, limitée à cinq tours."""
 import json
 import re
+import time
 from src.agent.registry import FUNCTIONS, tools_for
 from src.llm.client import LLMClient
 from src.security.permissions import allowed_tools
 from src.security.injection import wrap_untrusted
 from src.security.safety import safety_response
+from src.obs.tracing import start_run, log_tool
 
 def _finish(answer: str, stream_final: bool) -> dict:
     """Retourne une réponse factuelle, en fragments si demandé."""
@@ -43,12 +45,16 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
             messages.append(message)
             for call in calls:
                 fn = call["function"]; name=fn["name"]; args=fn.get("arguments",{})
+                tool_start=time.perf_counter()
                 if name not in allowed_tools(user["role"]):
                     payload={"ok":False,"error":"Outil non autorisé"}
                 elif name in {"cancel_appointment","reschedule_appointment"}:
                     payload=FUNCTIONS[name](user, "cancel" if name.startswith("cancel") else "reschedule", **args)
                 else:
                     payload=FUNCTIONS[name](user, **args)
+                elapsed=(time.perf_counter()-tool_start)*1000
+                with start_run("agent-tool-call"):
+                    log_tool(name, int(user["id"]), bool(payload.get("ok")), elapsed)
                 messages.append({"role":"tool","tool_name":name,"content":wrap_untrusted("resultat_outil",json.dumps(payload,ensure_ascii=False))})
                 if not payload.get("ok"):
                     return _finish(payload.get("error", "L'outil a échoué."), stream_final)
