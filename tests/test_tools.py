@@ -64,3 +64,12 @@ def test_agent_streams_final_response():
             yield "diffusée"
     result=run_agent({"id":1,"role":"patient"},"bonjour",FakeLLM(),stream_final=True)
     assert "stream" in result and "".join(result["stream"]) == "réponse diffusée"
+
+def test_agent_tool_call_returns_database_availability(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    patient=authenticate("patient1","demo123")
+    class FakeToolLLM:
+        def chat(self, messages, tools=None):
+            return {"message":{"content":"","tool_calls":[{"function":{"name":"list_availability","arguments":{}}}]}}
+    result=run_agent(patient,"Quels créneaux sont libres ?",FakeToolLLM())
+    assert result["ok"] and "Créneaux libres" in result["answer"]
