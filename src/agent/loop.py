@@ -31,7 +31,7 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
             from src.tools.appointments import request_change
             return request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
     action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b", text, re.I)
-    document_question = re.search(r"\b(tarif|prix|coût|coûte|combien|préparer|préparation|horaires|ouvert|règlement|urgence|accompagnant|paiement|consultation|cardiologie|échographie|prise de sang|examen|adresse|accès|réclamation|confidentialité|jeûne|retard|documents?)\b", text, re.I)
+    document_question = re.search(r"\b(tarif|prix|coût|cout|coûte|coute|combien|préparer|preparer|préparation|preparation|horaires|ouvert|règlement|reglement|urgence|accompagnant|paiement|consultation|cardiologie|échographie|echographie|prise de sang|examen|adresse|accès|acces|réclamation|reclamation|confidentialité|confidentialite|jeûne|jeune|retard|documents?)\b|^\s*(?:quel(?:le|s|les)?|que|comment|combien|où|ou|pourquoi|explique|donne)\b", text, re.I)
     if not action_request and document_question:
         document_result=FUNCTIONS["search_documents"](user, query=text)
         if document_result.get("ok"):
