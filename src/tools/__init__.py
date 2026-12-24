@@ -1,0 +1,1 @@
+"""Outils métier Medi AI."""
