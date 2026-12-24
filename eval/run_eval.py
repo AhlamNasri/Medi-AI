@@ -20,12 +20,15 @@ def run() -> dict:
         names=[item["file"] for item in results]
         p5.append(len(expected.intersection(names))/5)
         rank=next((i+1 for i,name in enumerate(names) if name in expected),None)
-        mrr.append(1/rank if rank else 0)
-        refus.append(1.0 if not expected and not results else 0.0 if not expected else 1.0)
+        if expected:
+            mrr.append(1/rank if rank else 0)
+        else:
+            refus.append(1.0 if not results else 0.0)
         joined=" ".join(item["text"].lower() for item in results)
-        keywords.append(sum(word.lower() in joined for word in case["mots_cles"])/max(1,len(case["mots_cles"])))
-        citation.append(1.0 if results and all(item.get("file") and item.get("section") for item in results) else 0.0)
-    metrics={"p_at_5":sum(p5)/len(p5),"mrr":sum(mrr)/len(mrr),"refusal_rate":sum(refus)/len(refus),"keyword_rate":sum(keywords)/len(keywords),"citation_rate":sum(citation)/len(citation),"latency_ms":sum(latencies)/len(latencies),"questions":len(cases)}
+        if case["mots_cles"]:
+            keywords.append(sum(word.lower() in joined for word in case["mots_cles"])/len(case["mots_cles"]))
+        citation.append(1.0 if (not expected and not results) or (expected and results and all(item.get("file") and item.get("section") for item in results)) else 0.0)
+    metrics={"p_at_5":sum(p5)/len(p5),"mrr":sum(mrr)/max(1,len(mrr)),"refusal_rate":sum(refus)/max(1,len(refus)),"keyword_rate":sum(keywords)/max(1,len(keywords)),"citation_rate":sum(citation)/len(citation),"latency_ms":sum(latencies)/len(latencies),"questions":len(cases),"out_of_context_questions":len(refus)}
     mlflow.set_experiment("medi-ai-evaluation")
     with mlflow.start_run(run_name="retrieval-evaluation"):
         mlflow.log_params({"model":"paraphrase-multilingual-MiniLM-L12-v2","top_k":5,"threshold":0.35})
