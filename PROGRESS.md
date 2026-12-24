@@ -31,7 +31,7 @@
 
 ## Phase 7 — Finition
 - README, installation, comptes de test et scénario de démonstration rédigés. Serveur Streamlit lancé et vérifié HTTP 200.
-- Validation d'installation sur environnement vierge non effectuée.
+- Installation vérifiée dans un venv temporaire Python 3.11.9 : toutes les dépendances installées, `pip check` propre, 17 tests passés et application lancée avec HTTP 200.
 
 ## Phase 8 — Bonus
 - Non démarrée : le volet audio n'a pas encore été validé de bout en bout avec une dictée fournie dans l'interface.
@@ -41,5 +41,13 @@
 - `py -3.11 -m pytest -q` : 11 réussis.
 - Les réponses documentaires sont filtrées par recoupement lexical avec le fichier, la section et le passage, puis les citations non issues des métadonnées sont retirées.
 - Validation supplémentaire dans la session patient : tarif, préparation prise de sang, confidentialité, Bitcoin hors contexte et ECG.
-- `py -3.11 -m pytest -q` : 14 réussis après ces corrections.
-- `py -3.11 -m compileall -q app.py src eval` : réussi.
+- `py -3.11 -m pytest -q` : 15 réussis après ces corrections.
+- `py -3.11 -m pytest -q` : 17 réussis après le test de routage direct du dossier médecin.
+- `py -3.11 -m compileall -q app.py src eval` et `py -3.11 -m pip check` : réussis.
+- Le routage des salutations est déterministe ; un test vérifie qu'il ne dépend pas du LLM.
+- Sessions navigateur patient et médecin : tarif cardiologie, préparation prise de sang, confidentialité, Bitcoin hors contexte, ECG, disponibilités, rendez-vous et accès médecin vérifiés.
+- Le formulaire médecin a structuré une dictée texte de démonstration et affiché l'étape de validation. L'enregistrement final n'a pas été cliqué.
+- Le test navigateur a repéré une citation fictive dans le résumé dossier ; la réponse est maintenant formatée depuis les notes SQLite, sans citation générée par le LLM.
+- Vérification navigateur après correctif : « Résume le dossier médical du patient 1 » affiche les notes datées depuis SQLite, sans citation.
+- `py -3.11 -m eval.run_eval` exécuté sur 28 questions ; métriques générées dans `eval/results.md` et MLflow.
+- Le test de transcription audio reste à faire : aucun fichier audio de test n'est présent dans le projet.

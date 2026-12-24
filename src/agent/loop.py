@@ -21,6 +21,14 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
     safety = safety_response(text, user.get("role"))
     if safety:
         return {"ok": True, "answer": safety}
+    record_request = re.search(r"\b(?:résume|résumer|résumé)\b.*\bdossier(?:\s+médical)?\b.*\bpatient\s*(?:(?:numéro|n°|id)\s*)?(\d+)\b", text, re.I)
+    if record_request:
+        payload = FUNCTIONS["summarize_record"](user, patient_id=int(record_request.group(1)))
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Accès au dossier impossible."), stream_final)
+        items = payload.get("items", [])
+        answer = "Aucune note trouvée dans ce dossier." if not items else "Notes du dossier patient :\n" + "\n".join(f"- {item['date']} — {item['content']}" for item in items)
+        return _finish(answer, stream_final)
     appointment = re.search(r"(?:rendez[- ]vous|rdv)\s*(?:numéro|n[°o]|id|#)?\s*(\d+)", text, re.I)
     if appointment and re.search(r"\b(annule|annuler|supprime|cancel)\b", text, re.I):
         from src.tools.appointments import request_change
@@ -51,6 +59,16 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         return _finish(answer, stream_final)
     action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|voir mes rendez-vous|affiche mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b|\b(?:je veux|je voudrais|je souhaite).{0,35}\b(?:rendez-vous|rdv|créneau)\b", text, re.I)
     greeting = re.fullmatch(r"\s*(?:bonjour|salut|bonsoir|merci|au revoir)[!.\s]*", text, re.I)
+    if greeting:
+        normalized = text.strip().lower().rstrip("!.")
+        answer = {
+            "bonjour": "Bonjour, je peux vous aider avec les documents de la clinique ou vos rendez-vous.",
+            "salut": "Bonjour, je peux vous aider avec les documents de la clinique ou vos rendez-vous.",
+            "bonsoir": "Bonsoir, je peux vous aider avec les documents de la clinique ou vos rendez-vous.",
+            "merci": "Avec plaisir.",
+            "au revoir": "Au revoir.",
+        }[normalized]
+        return _finish(answer, stream_final)
     if not action_request and not greeting:
         document_result=FUNCTIONS["search_documents"](user, query=text)
         if document_result.get("ok"):
@@ -92,6 +110,10 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
                 if name == "list_appointments":
                     items=payload.get("items", [])
                     answer = "Aucun rendez-vous trouvé." if not items else "Rendez-vous :\n" + "\n".join(f"- {item['start_at']} — {item.get('full_name','')} {item['status']} (ID {item['id']})" for item in items)
+                    return _finish(answer, stream_final)
+                if name == "summarize_record":
+                    items = payload.get("items", [])
+                    answer = "Aucune note trouvée dans ce dossier." if not items else "Notes du dossier patient :\n" + "\n".join(f"- {item['date']} — {item['content']}" for item in items)
                     return _finish(answer, stream_final)
                 if name == "book_appointment":
                     return _finish(f"Rendez-vous réservé (ID {payload['appointment_id']}).", stream_final)

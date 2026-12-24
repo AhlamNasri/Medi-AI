@@ -55,6 +55,31 @@ def test_doctor_only_record_and_role_tool_filter(tmp_path, monkeypatch):
     assert "summarize_record" not in {x["function"]["name"] for x in tools_for(patient)}
     assert "summarize_record" in {x["function"]["name"] for x in tools_for(doctor)}
 
+def test_agent_displays_record_notes_without_invented_citations(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    doctor=authenticate("medecin1","demo123")
+    class RecordToolLLM:
+        def chat(self, messages, tools=None):
+            return {"message":{"content":"", "tool_calls":[{"function":{"name":"summarize_record","arguments":{"patient_id":1}}}]}}
+    result=run_agent(doctor,"Résume le dossier médical du patient 1.",RecordToolLLM())
+    assert result["ok"]
+    assert "Dossier fictif de démonstration" in result["answer"]
+    assert "Sources :" not in result["answer"]
+    assert "données_non_fiables" not in result["answer"]
+
+def test_record_request_routes_directly_to_role_checked_tool(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    doctor=authenticate("medecin1","demo123")
+    patient=authenticate("patient1","demo123")
+    class NoCallLLM:
+        def chat(self, *args, **kwargs): raise AssertionError("la demande de dossier doit être routée directement")
+    allowed=run_agent(doctor,"Résume le dossier médical du patient 1.",NoCallLLM())
+    denied=run_agent(patient,"Résume le dossier médical du patient 1.",NoCallLLM())
+    assert allowed["ok"] and "Notes du dossier patient" in allowed["answer"]
+    assert "Sources :" not in allowed["answer"]
+    assert denied["ok"] and "médecin" in denied["answer"]
+    assert "Dossier fictif de démonstration" not in denied["answer"]
+
 def test_agent_streams_final_response():
     class FakeLLM:
         def chat(self, messages, tools=None):
@@ -62,8 +87,15 @@ def test_agent_streams_final_response():
         def stream(self, messages):
             yield "réponse "
             yield "diffusée"
-    result=run_agent({"id":1,"role":"patient"},"bonjour",FakeLLM(),stream_final=True)
+    result=run_agent({"id":1,"role":"patient"},"Réserve le créneau numéro 99 pour consultation.",FakeLLM(),stream_final=True)
     assert "stream" in result and "".join(result["stream"]) == "réponse diffusée"
+
+def test_greetings_are_deterministic_and_streamable():
+    class NoCallLLM:
+        def chat(self, *args, **kwargs): raise AssertionError("un salut ne doit pas appeler le LLM")
+    result=run_agent({"id":1,"role":"patient"},"bonjour",NoCallLLM(),stream_final=True)
+    answer="".join(result["stream"])
+    assert answer.startswith("Bonjour,") and "Olé" not in answer
 
 def test_agent_tool_call_returns_database_availability(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
