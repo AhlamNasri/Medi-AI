@@ -184,12 +184,16 @@ else:
             from src.audio.transcribe import transcribe
             st.session_state.transcript = transcribe(audio.getvalue())
         transcript = st.text_area("Transcription modifiable", value=st.session_state.get("transcript", ""), height=160)
-        if st.button("Structurer le compte rendu") and transcript:
+        if st.button("Structurer le compte rendu") and transcript.strip():
             from src.audio.structure import structure_report
+            st.session_state.pop("report_json", None)
             try:
-                st.session_state.report_json = structure_report(transcript).model_dump()
+                with st.spinner("Vérification et structuration en cours…"):
+                    st.session_state.report_json = structure_report(transcript).model_dump()
             except ValueError as exc:
                 st.error(str(exc))
+            except Exception as exc:
+                st.error(f"Impossible de structurer ce compte rendu ({type(exc).__name__}). Corrigez la transcription ou réessayez.")
         if st.session_state.get("report_json"):
             report = st.session_state.report_json
             st.json(report)
