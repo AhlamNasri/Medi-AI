@@ -82,3 +82,5 @@ def test_document_question_uses_rag_route(monkeypatch):
     monkeypatch.setitem(agent_loop.FUNCTIONS,"search_documents",lambda user,query:{"ok":True,"answer":"Je ne sais pas d'après les documents de la clinique."})
     result=run_agent({"id":1,"role":"patient"},"Quel est le cout du bitcoin ?")
     assert result["answer"] == "Je ne sais pas d'après les documents de la clinique."
+    result=run_agent({"id":1,"role":"patient"},"Parle-moi du bitcoin")
+    assert result["answer"] == "Je ne sais pas d'après les documents de la clinique."
