@@ -30,6 +30,11 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         if slot:
             from src.tools.appointments import request_change
             return request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
+    action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|quels?\s+(?:sont\s+)?créneaux?\s+disponibles?|disponibilités|liste mes rendez-vous|résume le dossier|résumer le dossier)\b", text, re.I)
+    if not action_request:
+        document_result=FUNCTIONS["search_documents"](user, query=text)
+        if document_result.get("ok"):
+            return _finish(document_result.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
     llm = llm or LLMClient()
     messages = [{"role":item["role"],"content":item["content"]} for item in (history or []) if item.get("role") in {"user","assistant"}]
     messages.append({"role":"user","content":text})
