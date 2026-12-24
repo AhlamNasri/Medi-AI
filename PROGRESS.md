@@ -27,6 +27,7 @@
 ## Phase 6 — Sécurité et évaluation
 - Barrière code diagnostic/urgence, délimiteurs d'injection, masquage, tests et jeu de 28 questions.
 - `py -3.11 -m eval.run_eval` produit et enregistre P@5, MRR, refus, mots-clés, citations et latence dans MLflow et `eval/results.md`.
+- `py -3.11 -m eval.calibrate_threshold` compare six seuils ; `0.35` est retenu pour conserver 85 % de rappel des documents attendus, avec 62,5 % de refus exact sur les huit cas hors contexte/non autorisés.
 
 ## Phase 7 — Finition
 - README, installation, comptes de test et scénario de démonstration rédigés. Serveur Streamlit lancé et vérifié HTTP 200.
@@ -37,5 +38,5 @@
 
 ## Vérification actuelle
 - Python 3.11.9, Ollama `qwen2.5:3b`, dépendances installées.
-- `py -3.11 -m pytest -q` : 10 réussis.
+- `py -3.11 -m pytest -q` : 11 réussis.
 - `py -3.11 -m compileall -q app.py src eval` : réussi.
