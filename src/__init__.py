@@ -1,0 +1,1 @@
+"""Application Medi AI."""

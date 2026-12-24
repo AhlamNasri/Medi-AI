@@ -1,0 +1,11 @@
+streamlit==1.45.1
+pydantic==2.11.7
+sentence-transformers==4.1.0
+faiss-cpu==1.11.0
+ollama==0.5.1
+faster-whisper==1.2.0
+mlflow==3.1.1
+pypdf==5.7.0
+rank-bm25==0.2.2
+mcp==1.9.4
+pytest==8.4.1
