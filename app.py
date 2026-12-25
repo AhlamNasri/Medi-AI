@@ -9,121 +9,22 @@ seed()
 st.set_page_config(page_title="Medi AI | Clinique Al Amal", page_icon="🩺", layout="centered")
 st.markdown("""
 <style>
-    :root {
-        --ink: #293545;
-        --muted: #6b7887;
-        --line: #e4e9e8;
-        --mint: #dff2eb;
-        --lavender: #ece9fa;
-        --peach: #fff0e7;
-        --blue: #e7f1fb;
-        --surface: rgba(255, 255, 255, .82);
-    }
-    .stApp {
-        color: var(--ink);
-        background:
-            radial-gradient(ellipse at 5% 0%, #e6f3ed 0, transparent 34rem),
-            radial-gradient(ellipse at 95% 5%, #f0edfb 0, transparent 30rem),
-            #f8faf9;
-    }
-    [data-testid="stHeader"] { background: rgba(248,250,249,.78); }
-    [data-testid="stMainBlockContainer"] { max-width: 900px; padding-top: 2.2rem; padding-bottom: 5rem; }
-    h1, h2, h3 { color: var(--ink); letter-spacing: -.025em; }
-    h1 { font-size: clamp(1.8rem, 5vw, 2.55rem) !important; }
-    h2, h3 { font-size: clamp(1.15rem, 3vw, 1.5rem) !important; }
-    p, label, [data-testid="stCaptionContainer"] { color: var(--muted); }
-    [data-testid="stMarkdownContainer"] a { color: #526d91; }
-    [data-testid="stForm"] {
-        padding: 1.4rem 1.5rem 1.2rem;
-        border: 1px solid var(--line);
-        border-radius: 22px;
-        background: var(--surface);
-        box-shadow: 0 14px 40px rgba(49, 69, 80, .07);
-    }
-    [data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea,
-    [data-testid="stNumberInput"] input {
-        border-radius: 13px;
-        border: 1px solid #dce5e3;
-        background: #fff;
-    }
-    [data-testid="stTextInput"] input:focus, [data-testid="stTextArea"] textarea:focus,
-    [data-testid="stNumberInput"] input:focus {
-        border-color: #9bcab8;
-        box-shadow: 0 0 0 3px rgba(155, 202, 184, .2);
-    }
-    [data-testid="stButton"] button, [data-testid="stFormSubmitButton"] button {
-        min-height: 2.65rem;
-        border: 1px solid #d8e7e1;
-        border-radius: 999px;
-        background: linear-gradient(120deg, #e4f3ec, #eeebfa);
-        color: #334a4a;
-        font-weight: 650;
-        transition: transform .16s ease, box-shadow .16s ease, filter .16s ease;
-    }
-    [data-testid="stButton"] button:hover, [data-testid="stFormSubmitButton"] button:hover {
-        border-color: #b7d5c9;
-        box-shadow: 0 6px 18px rgba(61, 88, 79, .12);
-        transform: translateY(-1px);
-        filter: saturate(1.08);
-    }
-    [data-testid="stChatMessage"] {
-        padding: .85rem 1rem;
-        margin: .65rem 0;
-        border: 1px solid rgba(218, 229, 225, .8);
-        border-radius: 18px;
-        background: rgba(255,255,255,.78);
-        box-shadow: 0 4px 14px rgba(49,69,80,.035);
-    }
-    [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"]) { background: #edf3fc; }
-    [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-assistant"]) { background: #f1f7f3; }
-    [data-testid="stChatInput"] textarea { border-radius: 18px; }
-    [data-testid="stFileUploaderDropzone"] {
-        border: 1px dashed #b8ccc4;
-        border-radius: 18px;
-        background: linear-gradient(135deg, #f2f9f5, #f7f5fd);
-    }
-    [data-testid="stAlert"] { border-radius: 16px; }
-    hr { border-color: var(--line); margin: 1.5rem 0; }
-    .brand-kicker {
-        display: inline-block;
-        padding: .35rem .7rem;
-        margin-bottom: .55rem;
-        border: 1px solid #d8e9e0;
-        border-radius: 999px;
-        background: rgba(255,255,255,.7);
-        color: #607d70;
-        font-size: .78rem;
-        font-weight: 700;
-        letter-spacing: .07em;
-        text-transform: uppercase;
-    }
-    .welcome-card {
-        padding: 1.25rem 1.4rem;
-        margin: .4rem 0 1.2rem;
-        border: 1px solid #e2eae6;
-        border-radius: 20px;
-        background: linear-gradient(115deg, rgba(225,243,235,.85), rgba(241,238,251,.82) 70%, rgba(255,243,235,.75));
-    }
-    .welcome-card p { margin: .3rem 0 0; color: #657586; }
-    .welcome-card strong { color: #344b4c; font-size: 1.12rem; }
-    @media (max-width: 640px) {
-        [data-testid="stMainBlockContainer"] { padding: 1.1rem .85rem 4rem; }
-        [data-testid="stForm"] { padding: 1.05rem; border-radius: 18px; }
-        [data-testid="stChatMessage"] { padding: .7rem .8rem; border-radius: 15px; }
-        [data-testid="stButton"] button, [data-testid="stFormSubmitButton"] button { width: 100%; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-        *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; }
-    }
+    [data-testid="stMainBlockContainer"] { max-width: 820px; padding-top: 3.5rem; }
+    .banner { padding: 1.5rem 1.7rem; margin-bottom: 1.2rem; border-radius: 6px 6px 28px 6px;
+              background: #0b4f4a; border-left: 8px solid #e0a526; }
+    .banner h1 { color: #fff; margin: 0; padding: 0; font-size: 2rem; }
+    .banner p { color: #d9ece8; margin: .3rem 0 0; }
+    [data-testid="stChatMessage"] { border: 1px solid rgba(11,79,74,.22); border-radius: 14px; padding: .8rem 1rem; }
+    [data-testid="stSidebar"] { border-right: 4px solid #0b4f4a; }
+    [data-testid="stSidebar"] button { justify-content: flex-start; text-align: left; border-radius: 8px; }
+    button:hover { border-color: #0b4f4a !important; }
 </style>
 """, unsafe_allow_html=True)
-st.markdown('<span class="brand-kicker">Clinique Al Amal · Assistant santé</span>', unsafe_allow_html=True)
-st.title("Medi AI")
-st.caption("Les informations de la clinique, vos rendez-vous et l’accompagnement de votre équipe médicale.")
+st.markdown('<div class="banner"><h1>Medi AI</h1><p>Clinique Al Amal, votre assistant pour les rendez-vous et les informations.</p></div>', unsafe_allow_html=True)
 if "user" not in st.session_state:
     _, login_col, _ = st.columns([0.7, 1.5, 0.7])
     with login_col:
-        st.markdown('<div class="welcome-card"><strong>Bienvenue</strong><p>Connectez-vous pour accéder à votre espace sécurisé.</p></div>', unsafe_allow_html=True)
+        st.subheader("Connexion")
         with st.form("login"):
             username = st.text_input("Identifiant", placeholder="Votre identifiant")
             password = st.text_input("Mot de passe", type="password", placeholder="Votre mot de passe")
@@ -134,21 +35,31 @@ if "user" not in st.session_state:
                     st.rerun()
                 st.error("Identifiant ou mot de passe incorrect.")
 else:
+    user = st.session_state.user
     role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
-    header_col, action_col = st.columns([4, 1.2], vertical_alignment="center")
-    with header_col:
-        st.markdown(f'<div class="welcome-card"><strong>Bonjour 👋</strong><p>Espace {role_labels.get(st.session_state.user["role"], "clinique")} · Accès selon votre rôle.</p></div>', unsafe_allow_html=True)
-    with action_col:
+    examples = {
+        "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
+        "secretaire": ["Montre les rendez-vous", "Quels créneaux sont disponibles ?", "Quels sont les horaires du samedi ?"],
+        "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
+    }
+    with st.sidebar:
+        st.subheader(f"Espace {role_labels.get(user['role'], 'clinique')}")
+        st.caption(f"Connecté en tant que {user['username']}")
+        st.write("Questions fréquentes")
+        for question in examples.get(user["role"], []):
+            st.button(question, key=f"q_{question}", use_container_width=True,
+                      on_click=st.session_state.__setitem__, args=("quick", question))
+        st.divider()
         if st.button("Se déconnecter", use_container_width=True):
             st.session_state.clear()
             st.rerun()
-    user = st.session_state.user
-    st.subheader("Assistant de la clinique")
-    st.caption("Posez vos questions ou gérez vos rendez-vous en français.")
     if "messages" not in st.session_state: st.session_state.messages = []
+    if not st.session_state.messages and "quick" not in st.session_state:
+        st.write("Bonjour 👋 Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
     for item in st.session_state.messages:
         with st.chat_message(item["role"]): st.markdown(item["content"])
-    prompt = st.chat_input("Posez une question ou demandez un rendez-vous")
+    typed = st.chat_input("Posez une question ou demandez un rendez-vous")
+    prompt = st.session_state.pop("quick", None) or typed
     if prompt:
         previous_messages = list(st.session_state.messages)
         st.session_state.messages.append({"role":"user","content":prompt})
