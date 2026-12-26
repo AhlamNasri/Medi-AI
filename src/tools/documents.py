@@ -65,6 +65,21 @@ def _answer_is_grounded(answer: str, passages: list[dict]) -> bool:
             return False
     return bool(sentences)
 
+def _answer_covers_supported_query_terms(query: str, answer: str, passages: list[dict]) -> bool:
+    """Vérifie que la réponse ne laisse pas de côté le sujet demandé et sourcé."""
+    query_roots = {
+        term[:5] if len(term) >= 6 else term
+        for term in _tokens(query)
+    }
+    evidence_terms = _tokens(" ".join(
+        f"{item['file']} {item['section']} {item['text']}" for item in passages
+    ))
+    evidence_roots = {term[:5] if len(term) >= 6 else term for term in evidence_terms}
+    answer_terms = _tokens(answer)
+    answer_roots = {term[:5] if len(term) >= 6 else term for term in answer_terms}
+    supported_query_terms = query_roots & evidence_roots
+    return supported_query_terms <= answer_roots
+
 def _answer_from_passages(passages: list[dict]) -> str:
     """Retourne les extraits eux-mêmes si le résumé n'est pas étayé."""
     return "\n\n".join(
@@ -93,7 +108,10 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
     data = "\n\n".join(f"[{p['file']}, {p['section']}] {p['text']}" for p in passages)
     result = llm.chat([{"role":"user","content":f"Question : {original_query}\nExtraits :\n{wrap_untrusted('documents', data)}\nRéponds brièvement et uniquement avec les faits explicitement présents dans les extraits. N'ajoute aucun détail, conseil médical, délai ou consigne qui n'y figure pas. Si un détail demandé est absent, dis clairement qu'il n'est pas précisé dans les documents. Cite seulement les sources fournies."}])
     answer = result.get("message", {}).get("content", "")
-    if not _answer_is_grounded(answer, passages):
+    if (
+        not _answer_is_grounded(answer, passages)
+        or not _answer_covers_supported_query_terms(original_query, answer, passages)
+    ):
         answer = _answer_from_passages(passages)
     sources = list(dict.fromkeys(f"[{p['file']}, {p['section']}]" for p in passages))
     citation_line = "Sources : " + ", ".join(sources)
