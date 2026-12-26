@@ -1,5 +1,5 @@
 # Confidentialité et données
 ## Données personnelles
-Les données de démonstration de Medi AI sont fictives. Dans un contexte réel, l'accès aux informations médicales est limité aux personnes autorisées.
+Les données de démonstration de Medi AI sont fictives. L'accès est protégé par une authentification et des droits associés au rôle du compte : un patient consulte uniquement ses propres rendez-vous, tandis que le résumé des dossiers médicaux est réservé au médecin. Les consultations de dossier, autorisées ou refusées, sont inscrites dans un journal d'audit sans y recopier le contenu médical.
 ## Questions sur un dossier
-Un patient s'adresse à son médecin pour une question concernant son dossier.
+Pour toute question sur le contenu d'un dossier médical, le patient s'adresse à son médecin. Ne transmettez pas d'informations médicales sensibles dans un message non sécurisé.

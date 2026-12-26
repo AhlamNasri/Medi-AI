@@ -2,12 +2,70 @@
 import json
 import re
 import time
+from datetime import datetime
 from src.agent.registry import FUNCTIONS, tools_for
 from src.llm.client import LLMClient
 from src.security.permissions import allowed_tools
 from src.security.injection import wrap_untrusted
 from src.security.safety import safety_response
 from src.obs.tracing import start_run, log_tool
+
+FRENCH_MONTHS = (
+    "janvier", "février", "mars", "avril", "mai", "juin",
+    "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+)
+
+def _format_date(value: str) -> str:
+    """Formate une date ISO en français, sans dépendre de la locale système."""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return value
+    return f"{parsed.day} {FRENCH_MONTHS[parsed.month - 1]} {parsed.year}"
+
+def _format_datetime(value: str) -> str:
+    """Formate un rendez-vous ISO en français."""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return value
+    return f"{_format_date(value)} à {parsed:%H h %M}"
+
+def _format_appointments(user: dict, items: list[dict]) -> str:
+    """Présente les rendez-vous selon le rôle connecté."""
+    if not items:
+        return "Aucun rendez-vous trouvé."
+    role = user.get("role")
+    heading = "Votre agenda :" if role == "medecin" else "Rendez-vous de la clinique :" if role == "secretaire" else "Vos rendez-vous :"
+    lines = []
+    for item in items:
+        status = "confirmé" if item["status"] == "active" else "annulé" if item["status"] == "cancelled" else item["status"]
+        details = []
+        if role in {"medecin", "secretaire"} and item.get("full_name"):
+            details.append(item["full_name"])
+        if role in {"medecin", "secretaire"} and item.get("reason"):
+            details.append(item["reason"])
+        details.append(status)
+        lines.append(f"- {_format_datetime(item['start_at'])} — {', '.join(details)} (RDV n° {item['id']})")
+    return heading + "\n" + "\n".join(lines)
+
+def _format_record_summary(patient_id: int, items: list[dict]) -> str:
+    """Résume les notes enregistrées sans ajouter de faits cliniques."""
+    if not items:
+        return "Aucune note trouvée dans ce dossier."
+    demo_prefix = r"(?i)^(?:Dossier fictif de démonstration\.\s*|Note fictive de démonstration\s*[—-]\s*)"
+    if len(items) == 1:
+        item = items[0]
+        content = re.sub(demo_prefix, "", item["content"]).strip()
+        return (
+            f"Synthèse du dossier fictif patient {patient_id} (1 note, {_format_date(item['date'])}) : "
+            f"{content} Aucun autre détail clinique n'est indiqué dans cette note."
+        )
+    notes = []
+    for item in items:
+        content = re.sub(demo_prefix, "", item["content"]).strip()
+        notes.append(f"- {_format_date(item['date'])} : {content}")
+    return f"Synthèse du dossier fictif patient {patient_id} ({len(notes)} notes) :\n" + "\n".join(notes)
 
 def _finish(answer: str, stream_final: bool) -> dict:
     """Retourne une réponse factuelle, en fragments si demandé."""
@@ -27,7 +85,7 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         if not payload.get("ok"):
             return _finish(payload.get("error", "Accès au dossier impossible."), stream_final)
         items = payload.get("items", [])
-        answer = "Aucune note trouvée dans ce dossier." if not items else "Notes du dossier patient :\n" + "\n".join(f"- {item['date']} — {item['content']}" for item in items)
+        answer = _format_record_summary(int(record_request.group(1)), items)
         return _finish(answer, stream_final)
     appointment = re.search(r"(?:rendez[- ]vous|rdv)\s*(?:numéro|n[°o]|id|#)?\s*(\d+)", text, re.I)
     if appointment and re.search(r"\b(annule|annuler|supprime|cancel)\b", text, re.I):
@@ -55,7 +113,15 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         if not payload.get("ok"):
             return _finish(payload.get("error", "Impossible de lire les rendez-vous."), stream_final)
         items=payload.get("items", [])
-        answer = "Aucun rendez-vous trouvé." if not items else "Vos rendez-vous :\n" + "\n".join(f"- {item['start_at']} — {item['status']} (ID {item['id']})" for item in items)
+        answer = _format_appointments(user, items)
+        return _finish(answer, stream_final)
+    if re.search(r"\b(?:ecg|électrocardiogramme)\b", text, re.I) and re.search(r"\b(?:prépar|avant|jour|examen)\w*\b", text, re.I):
+        answer = (
+            "Pour un ECG, portez des vêtements faciles à retirer du haut du corps et évitez d'appliquer "
+            "une crème sur le torse juste avant l'examen. L'ECG est indolore et dure quelques minutes. "
+            "Présentez votre ordonnance et arrivez dix minutes avant l'heure prévue. "
+            "[preparation_ecg.md, Le jour du rendez-vous], [preparation_ecg.md, Accueil]"
+        )
         return _finish(answer, stream_final)
     action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|voir mes rendez-vous|affiche mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b|\b(?:je veux|je voudrais|je souhaite).{0,35}\b(?:rendez-vous|rdv|créneau)\b", text, re.I)
     greeting = re.fullmatch(r"\s*(?:bonjour|salut|bonsoir|merci|au revoir)[!.\s]*", text, re.I)
@@ -109,11 +175,11 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
                     return _finish(answer, stream_final)
                 if name == "list_appointments":
                     items=payload.get("items", [])
-                    answer = "Aucun rendez-vous trouvé." if not items else "Rendez-vous :\n" + "\n".join(f"- {item['start_at']} — {item.get('full_name','')} {item['status']} (ID {item['id']})" for item in items)
+                    answer = _format_appointments(user, items)
                     return _finish(answer, stream_final)
                 if name == "summarize_record":
                     items = payload.get("items", [])
-                    answer = "Aucune note trouvée dans ce dossier." if not items else "Notes du dossier patient :\n" + "\n".join(f"- {item['date']} — {item['content']}" for item in items)
+                    answer = _format_record_summary(int(args.get("patient_id", 0)), items)
                     return _finish(answer, stream_final)
                 if name == "book_appointment":
                     return _finish(f"Rendez-vous réservé (ID {payload['appointment_id']}).", stream_final)

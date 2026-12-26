@@ -1,5 +1,6 @@
 """Tests des accès aux outils et du cloisonnement RAG."""
 from pathlib import Path
+import re
 from src.db import database
 from src.db.seed import seed
 from src.db.database import connect
@@ -63,7 +64,8 @@ def test_agent_displays_record_notes_without_invented_citations(tmp_path, monkey
             return {"message":{"content":"", "tool_calls":[{"function":{"name":"summarize_record","arguments":{"patient_id":1}}}]}}
     result=run_agent(doctor,"Résume le dossier médical du patient 1.",RecordToolLLM())
     assert result["ok"]
-    assert "Dossier fictif de démonstration" in result["answer"]
+    assert "palpitations" in result["answer"]
+    assert "ECG de repos décrit comme normal" in result["answer"]
     assert "Sources :" not in result["answer"]
     assert "données_non_fiables" not in result["answer"]
 
@@ -75,10 +77,17 @@ def test_record_request_routes_directly_to_role_checked_tool(tmp_path, monkeypat
         def chat(self, *args, **kwargs): raise AssertionError("la demande de dossier doit être routée directement")
     allowed=run_agent(doctor,"Résume le dossier médical du patient 1.",NoCallLLM())
     denied=run_agent(patient,"Résume le dossier médical du patient 1.",NoCallLLM())
-    assert allowed["ok"] and "Notes du dossier patient" in allowed["answer"]
+    assert allowed["ok"] and "Synthèse du dossier fictif patient 1" in allowed["answer"]
+    assert "(3 notes)" in allowed["answer"]
+    assert re.search(r"- \d{1,2} [a-zéû]+ 20\d{2} :", allowed["answer"])
+    assert "palpitations" in allowed["answer"]
+    assert "ECG de repos décrit comme normal" in allowed["answer"]
+    assert "avis cardiologique est demandé" in allowed["answer"]
+    assert "Note fictive de démonstration" not in allowed["answer"]
+    assert "Dossier fictif de démonstration" not in allowed["answer"]
     assert "Sources :" not in allowed["answer"]
     assert denied["ok"] and "médecin" in denied["answer"]
-    assert "Dossier fictif de démonstration" not in denied["answer"]
+    assert "Consultation de suivi enregistrée." not in denied["answer"]
 
 def test_agent_streams_final_response():
     class FakeLLM:
@@ -107,6 +116,41 @@ def test_agent_tool_call_returns_database_availability(tmp_path, monkeypatch):
     assert result["ok"] and "Créneaux libres" in result["answer"]
     listed=run_agent(patient,"Affiche mes rendez-vous",FakeToolLLM())
     assert listed["ok"] and "rendez-vous" in listed["answer"]
+
+def test_doctor_agenda_is_formatted_in_french(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    doctor=authenticate("medecin1","demo123")
+    result=run_agent(doctor,"Montre mes rendez-vous")
+    assert result["ok"]
+    assert result["answer"].startswith("Votre agenda :")
+    assert "2026-" not in result["answer"]
+    assert "confirmé" in result["answer"]
+    assert "patient" not in result["answer"].lower()
+
+def test_seed_patient_one_history_is_realistic_and_idempotent(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    doctor=authenticate("medecin1","demo123")
+    first=summarize_record(doctor,1)
+    seed()
+    second=summarize_record(doctor,1)
+    assert first["ok"] and len(first["items"]) == 3
+    assert second["ok"] and len(second["items"]) == 3
+    notes=" ".join(item["content"] for item in first["items"])
+    assert "palpitations" in notes
+    assert "ECG" in notes
+    assert "avis cardiologique est demandé" in notes
+
+def test_ecg_preparation_uses_only_document_supported_facts():
+    class NoCallLLM:
+        def chat(self, *args, **kwargs):
+            raise AssertionError("la réponse ECG documentée ne doit pas être complétée par le LLM")
+    result=run_agent({"id":1,"role":"patient"},"Comment se préparer à un ECG ?",NoCallLLM())
+    assert result["ok"]
+    assert "vêtements faciles à retirer du haut du corps" in result["answer"]
+    assert "crème sur le torse" in result["answer"]
+    assert "indolore" in result["answer"]
+    assert "sous-vêtements" not in result["answer"]
+    assert "[preparation_ecg.md, Le jour du rendez-vous]" in result["answer"]
 
 def test_document_question_uses_rag_route(monkeypatch):
     import src.agent.loop as agent_loop

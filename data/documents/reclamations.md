@@ -1,5 +1,5 @@
 # Réclamations et retours
 ## Faire une remarque
-Adressez votre remarque à l'accueil ou au responsable de la clinique. Indiquez une date et un moyen de contact si vous souhaitez une réponse.
+Pour déposer une réclamation ou faire une remarque, adressez-vous à l'accueil ou au responsable de la clinique. Décrivez brièvement la situation et indiquez la date concernée. Ajoutez un moyen de contact seulement si vous souhaitez recevoir une réponse.
 ## Confidentialité
 Ne transmettez pas d'information médicale sensible dans un message non sécurisé.

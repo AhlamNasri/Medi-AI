@@ -17,4 +17,4 @@ def test_three_roles_authenticate(tmp_path: Path, monkeypatch):
     assert authenticate("patient1", "incorrect") is None
     with connect() as db:
         assert db.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 3
-        assert db.execute("SELECT COUNT(*) FROM medical_records").fetchone()[0] == 5
+        assert db.execute("SELECT COUNT(*) FROM medical_records").fetchone()[0] == 7

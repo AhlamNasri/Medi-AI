@@ -41,7 +41,7 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
     best_score = passages[0]["score"]
     passages = [item for item in passages if item["score"] >= best_score - 0.12]
     data = "\n\n".join(f"[{p['file']}, {p['section']}] {p['text']}" for p in passages)
-    result = llm.chat([{"role":"user","content":f"Question : {query}\nExtraits :\n{wrap_untrusted('documents', data)}\nRéponds uniquement à partir des extraits."}])
+    result = llm.chat([{"role":"user","content":f"Question : {query}\nExtraits :\n{wrap_untrusted('documents', data)}\nRéponds brièvement et uniquement avec les faits explicitement présents dans les extraits. N'ajoute aucun détail, conseil médical, délai ou consigne qui n'y figure pas. Si un détail demandé est absent, dis clairement qu'il n'est pas précisé dans les documents. Cite seulement les sources fournies."}])
     answer = result.get("message", {}).get("content", "")
     sources = list(dict.fromkeys(f"[{p['file']}, {p['section']}]" for p in passages))
     citation_line = "Sources : " + ", ".join(sources)

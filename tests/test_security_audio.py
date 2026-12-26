@@ -63,7 +63,10 @@ def test_document_sources_keep_only_close_matches():
                 {"text":"documents identité","file":"faq.md","section":"Accueil","score":0.55,"access":"public"},
             ]
     class FakeLLM:
-        def chat(self, messages): return {"message":{"content":"Le tarif est de 350 dirhams."}}
+        def chat(self, messages):
+            assert "N'ajoute aucun détail" in messages[0]["content"]
+            assert "Si un détail demandé est absent" in messages[0]["content"]
+            return {"message":{"content":"Le tarif est de 350 dirhams."}}
     result=search_documents({"role":"patient"},"tarif cardiologie",FakeRetriever(),FakeLLM())
     assert set(result["sources"]) == {"[tarifs.md, Consultations]", "[tarifs.pdf, Tarifs]"}
     class InvalidCitationLLM:
