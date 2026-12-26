@@ -117,7 +117,7 @@ def _availability_filters_from_text(text: str, today: date | None = None) -> dic
         filters["doctor_id"] = int(doctor_match.group(1))
     return filters
 
-def _format_availability(items: list[dict], filters: dict) -> str:
+def _format_availability(items: list[dict], filters: dict, daypart: str | None = None) -> str:
     """Présente les disponibilités et les filtres réellement recherchés."""
     scope = []
     if filters.get("specialty"):
@@ -132,6 +132,10 @@ def _format_availability(items: list[dict], filters: dict) -> str:
         scope.append(f"jusqu'au {_format_date(date_to)}")
     if filters.get("doctor_id") is not None:
         scope.append(f"médecin n° {filters['doctor_id']}")
+    if daypart == "morning":
+        scope.append("le matin")
+    elif daypart == "afternoon":
+        scope.append("l'après-midi")
     qualifier = f" pour {' '.join(scope)}" if scope else ""
     if not items:
         return f"Aucun créneau libre trouvé{qualifier}."
@@ -140,6 +144,111 @@ def _format_availability(items: list[dict], filters: dict) -> str:
         for item in items
     )
     return f"Créneaux libres{qualifier} :\n{lines}"
+
+def _last_availability_context(history: list[dict] | None) -> tuple[str, str] | None:
+    """Retrouve la demande et la dernière liste de disponibilités affichée."""
+    messages = history or []
+    for index in range(len(messages) - 1, -1, -1):
+        item = messages[index]
+        if item.get("role") != "assistant":
+            continue
+        answer = item.get("content", "")
+        if not re.match(r"\s*(?:Créneaux libres|Aucun créneau libre trouvé)", answer, re.IGNORECASE):
+            continue
+        question = next(
+            (previous.get("content", "") for previous in reversed(messages[:index]) if previous.get("role") == "user"),
+            "",
+        )
+        if question:
+            return question, answer
+    return None
+
+def _daypart_from_text(text: str) -> str | None:
+    """Reconnaît les périodes de la journée demandées."""
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    if re.search(r"\bmatin\b", normalized):
+        return "morning"
+    if re.search(r"\bapres\s*midi\b", normalized):
+        return "afternoon"
+    return None
+
+def _is_daypart_followup(text: str) -> bool:
+    """Vérifie qu'un message court affine la période précédente."""
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    return bool(re.fullmatch(r"(?:et )?(?:le |l )?(?:matin|apres midi)", normalized))
+
+def _filter_availability_daypart(items: list[dict], daypart: str) -> list[dict]:
+    """Filtre les créneaux affichés le matin ou l'après-midi."""
+    filtered = []
+    for item in items:
+        try:
+            hour = datetime.fromisoformat(item["start_at"].replace("Z", "+00:00")).hour
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (daypart == "morning" and hour < 12) or (daypart == "afternoon" and hour >= 12):
+            filtered.append(item)
+    return filtered
+
+def _selection_index(text: str) -> int | None:
+    """Retourne l'index d'un créneau désigné par son rang dans la liste."""
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    if not re.search(r"\b(?:prend\w*|reserv\w*|book\w*)\b", normalized):
+        return None
+    ordinals = (
+        (0, r"\b(?:premier|premiere|1er|1re|1ere|premierement)\b"),
+        (1, r"\b(?:deuxieme|second|seconde|2e|2eme)\b"),
+        (2, r"\b(?:troisieme|3e|3eme)\b"),
+        (3, r"\b(?:quatrieme|4e|4eme)\b"),
+        (4, r"\b(?:cinquieme|5e|5eme)\b"),
+    )
+    return next((index for index, pattern in ordinals if re.search(pattern, normalized)), None)
+
+def _displayed_availability_slots(answer: str) -> list[dict]:
+    """Extrait les identifiants et horaires des créneaux réellement affichés."""
+    slots = []
+    for line in answer.splitlines():
+        slot_match = re.search(r"\bcréneau\s+(\d+)\b", line, re.IGNORECASE)
+        moment_match = re.search(r"\b(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2})", line)
+        if slot_match:
+            slots.append({
+                "slot_id": int(slot_match.group(1)),
+                "start_at": moment_match.group(1) if moment_match else None,
+            })
+    return slots
+
+def _handle_contextual_slot_selection(
+    user: dict, text: str, history: list[dict], answer: str, stream_final: bool
+) -> dict:
+    """Sélectionne un créneau affiché, puis exige le motif avant de réserver."""
+    index = _selection_index(text)
+    if index is None:
+        return {"ok": False, "error": "Sélection de créneau non reconnue."}
+    slots = _displayed_availability_slots(answer)
+    if index >= len(slots):
+        return _finish("La liste précédente ne contient pas ce créneau. Lequel souhaitez-vous choisir ?", stream_final)
+    selected = slots[index]
+    ordinal = ("premier", "deuxième", "troisième", "quatrième", "cinquième")[index]
+    details = f"créneau n° {selected['slot_id']}"
+    if selected["start_at"]:
+        details += f", le {_format_datetime(selected['start_at'])}"
+    reason = _explicit_booking_reason(text, history)
+    if reason is None:
+        return _finish(
+            f"Le {ordinal} créneau affiché est le {details}. {_missing_booking_reason_answer()}",
+            stream_final,
+        )
+    if "book_appointment" not in allowed_tools(user["role"]):
+        return _finish("La réservation n'est pas autorisée pour votre rôle.", stream_final)
+    started = time.perf_counter()
+    payload = FUNCTIONS["book_appointment"](user, slot_id=selected["slot_id"], reason=reason)
+    log_tool("book_appointment", int(user["id"]), bool(payload.get("ok")), (time.perf_counter() - started) * 1000)
+    if not payload.get("ok"):
+        return _finish(payload.get("error", "La réservation a échoué."), stream_final)
+    return _finish(f"Rendez-vous réservé (ID {payload['appointment_id']}).", stream_final)
 
 def _finish(answer: str, stream_final: bool) -> dict:
     """Retourne une réponse factuelle, en fragments si demandé."""
@@ -272,6 +381,19 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
         if not payload.get("ok"):
             return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
         return _finish(_format_availability(payload.get("items", []), filters), stream_final)
+    availability_context = _last_availability_context(history)
+    if availability_context:
+        selection_index = _selection_index(text)
+        if selection_index is not None:
+            return _handle_contextual_slot_selection(user, text, history or [], availability_context[1], stream_final)
+        daypart = _daypart_from_text(text)
+        if daypart and _is_daypart_followup(text):
+            filters = _availability_filters_from_text(availability_context[0])
+            payload = FUNCTIONS["list_availability"](user, **filters)
+            if not payload.get("ok"):
+                return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
+            items = _filter_availability_daypart(payload.get("items", []), daypart)
+            return _finish(_format_availability(items, filters, daypart=daypart), stream_final)
     appointment_list_request = re.search(r"\b(?:liste|affiche|montre|voir|consulte|consulter).{0,20}\b(?:mes\s+)?rendez-vous\b", text, re.I)
     if appointment_list_request:
         payload = FUNCTIONS["list_appointments"](user)
