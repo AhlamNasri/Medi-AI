@@ -100,6 +100,16 @@ def _normalized(value: str) -> str:
     )
 
 
+def _normalize_specialty(value: str) -> str:
+    """Normalise les appellations courantes vers les spécialités stockées."""
+    normalized = " ".join(_normalized(value).split())
+    if normalized in {"cardiologue", "cardiologues", "cardiologie", "cardiology", "cardiologist"}:
+        return "cardiologie"
+    if normalized in {"generaliste", "generalistes", "medecin generaliste", "medecine generale"}:
+        return "medecine generale"
+    return normalized
+
+
 def _query_date(query: str) -> str | None:
     """Convertit les formulations de date courantes en date ISO locale."""
     from datetime import date, timedelta

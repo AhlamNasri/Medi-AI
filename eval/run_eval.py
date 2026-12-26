@@ -35,6 +35,49 @@ def _mean(values: list[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
+def evaluate_cases(cases: list[dict], retriever: Retriever) -> dict[str, float | int]:
+    """Calcule les métriques RAG de base sans compter les sondes d'accès refusées."""
+    precision: list[float] = []
+    reciprocal_rank: list[float] = []
+    source_hits: list[float] = []
+    refusals: list[float] = []
+    keywords: list[float] = []
+    latencies: list[float] = []
+    unauthorized_cases = 0
+    for case in cases:
+        started = time.perf_counter()
+        results = retriever.search(case["question"], case["role"], 5)
+        latencies.append((time.perf_counter() - started) * 1000)
+        if case.get("non_autorise"):
+            unauthorized_cases += 1
+            continue
+        expected = set(case.get("documents_attendus", []))
+        names = [item.get("file") for item in results]
+        if expected:
+            precision.append(len(expected.intersection(names)) / 5)
+            rank = next((index + 1 for index, name in enumerate(names) if name in expected), None)
+            source_hits.append(float(rank is not None))
+            reciprocal_rank.append(1 / rank if rank else 0.0)
+            terms = case.get("mots_cles", [])
+            evidence = _plain(" ".join(item.get("text", "") for item in results))
+            if terms:
+                keywords.append(sum(_plain(term) in evidence for term in terms) / len(terms))
+        else:
+            refusals.append(float(not results))
+    return {
+        "p_at_5": _mean(precision),
+        "mrr": _mean(reciprocal_rank),
+        "source_hit_rate": _mean(source_hits),
+        "refusal_rate": _mean(refusals),
+        "keyword_rate": _mean(keywords),
+        "latency_ms": _mean(latencies),
+        "questions": len(cases),
+        "in_scope_questions": len(source_hits),
+        "out_of_context_questions": len(refusals),
+        "unauthorized_cases": unauthorized_cases,
+    }
+
+
 def _access_refusal_metrics(cases: list[dict]) -> tuple[float, int]:
     """Exécute les sondes d'accès sur une base temporaire fictive."""
     probes = [case["access_probe"] for case in cases if case.get("access_probe")]
