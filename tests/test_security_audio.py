@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import faiss
 import numpy as np
 from src.audio.schemas import Report
-from src.audio.structure import structure_report
+from src.audio.structure import parse_exam_lines, structure_report
 from src.rag import retriever as retriever_module
 from src.rag.retriever import Retriever
 from src.rag.chunking import split_document
@@ -19,6 +19,14 @@ import pytest
 def test_report_validation():
     report=Report.model_validate({"motif":"suivi","examens":[{"nom":"ECG"}],"suivi":None})
     assert report.examens[0].resultat is None
+
+def test_plain_exam_lines_are_converted_without_json():
+    exams = parse_exam_lines("ECG — normal\nRadiographie thoracique: sans anomalie\nPrise de sang")
+    assert exams == [
+        {"nom": "ECG", "resultat": "normal"},
+        {"nom": "Radiographie thoracique", "resultat": "sans anomalie"},
+        {"nom": "Prise de sang", "resultat": None},
+    ]
 
 def test_embedding_chunks_are_short_and_overlap():
     words = [f"mot{index}" for index in range(200)]

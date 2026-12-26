@@ -1,5 +1,6 @@
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('patient','secretaire','medecin')));
+CREATE TABLE IF NOT EXISTS web_sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS patients (id INTEGER PRIMARY KEY, user_id INTEGER UNIQUE REFERENCES users(id), full_name TEXT NOT NULL, phone TEXT NOT NULL, birth_date TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS doctors (id INTEGER PRIMARY KEY, user_id INTEGER UNIQUE REFERENCES users(id), full_name TEXT NOT NULL, specialty TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS slots (id INTEGER PRIMARY KEY, doctor_id INTEGER NOT NULL REFERENCES doctors(id), start_at TEXT NOT NULL, is_booked INTEGER NOT NULL DEFAULT 0 CHECK(is_booked IN (0,1)), UNIQUE(doctor_id, start_at));

@@ -12,6 +12,21 @@ CLINICAL_CONTEXT = re.compile(
     re.IGNORECASE,
 )
 
+def parse_exam_lines(text: str) -> list[dict[str, str | None]]:
+    """Convertit une saisie simple, un examen par ligne, en éléments validables."""
+    exams = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = re.split(r"\s+(?:—|–|-)\s+|:\s*", line, maxsplit=1)
+        name = parts[0].strip()
+        result = parts[1].strip() if len(parts) > 1 else ""
+        if name:
+            exams.append({"nom": name, "resultat": result or None})
+    return exams
+
+
 def structure_report(text: str, llm: LLMClient | None = None) -> Report:
     """Structure une transcription clinique et signale les entrées hors sujet."""
     if not text.strip():
