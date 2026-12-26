@@ -83,14 +83,26 @@ def _availability_filters_from_text(text: str, today: date | None = None) -> dic
         filters["specialty"] = "médecine générale"
 
     requested_date = None
+    requested_range = None
     iso_date = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
     if iso_date:
         try:
             requested_date = date.fromisoformat(iso_date.group(1))
         except ValueError:
-            requested_date = None
+            requested_date = iso_date.group(1)
     if requested_date is None:
-        if re.search(r"\bapres demain\b", plain):
+        numeric_date = re.search(r"\b(\d{1,2})[/.\-](\d{1,2})[/.\-](20\d{2})\b", text)
+        if numeric_date:
+            day, month, year = (int(value) for value in numeric_date.groups())
+            try:
+                requested_date = date(year, month, day)
+            except ValueError:
+                requested_date = f"{year:04d}-{month:02d}-{day:02d}"
+        elif re.search(r"\bsemaine prochaine\b", plain):
+            days_to_next_monday = 7 - current_day.weekday()
+            monday = current_day + timedelta(days=days_to_next_monday)
+            requested_range = (monday, monday + timedelta(days=6))
+        elif re.search(r"\bapres demain\b", plain):
             requested_date = current_day + timedelta(days=2)
         elif re.search(r"\bdemain\b", plain):
             requested_date = current_day + timedelta(days=1)
@@ -109,13 +121,53 @@ def _availability_filters_from_text(text: str, today: date | None = None) -> dic
                     days_ahead = 7
                 requested_date = current_day + timedelta(days=days_ahead)
     if requested_date is not None:
-        filters["date_from"] = requested_date.isoformat()
-        filters["date_to"] = requested_date.isoformat()
+        value = requested_date.isoformat() if isinstance(requested_date, date) else requested_date
+        filters["date_from"] = value
+        filters["date_to"] = value
+    elif requested_range is not None:
+        filters["date_from"] = requested_range[0].isoformat()
+        filters["date_to"] = requested_range[1].isoformat()
 
     doctor_match = re.search(r"\b(?:medecin|docteur)\s+(?:(?:numero|id|n)\s*)?(\d+)\b", plain)
     if doctor_match:
         filters["doctor_id"] = int(doctor_match.group(1))
     return filters
+
+def _is_availability_request(text: str) -> bool:
+    """Repère les demandes de disponibilités formulées en langage courant."""
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    if re.match(r"^(?:comment|pourquoi|que faire pour)\b", normalized) or _is_explicit_slot_booking(text):
+        return False
+    availability_wording = re.search(
+        r"\b(?:disponibilit\w*|creneaux?\b.{0,60}\b(?:libres?|disponibles?)|"
+        r"(?:est|sont|serait|seraient)\s+(?:libre|disponible)s?)\b",
+        normalized,
+    )
+    if availability_wording:
+        return True
+    provider = re.search(r"\b(?:cardiolog\w*|generalist\w*|medecin\w*|docteur\w*|specialist\w*)\b", normalized)
+    temporal = re.search(
+        r"\b(?:demain|apres demain|aujourd hui|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|"
+        r"semaine prochaine|20\d{2} \d{2} \d{2}|\d{1,2} \d{1,2} 20\d{2}|matin|apres midi)\b",
+        normalized,
+    )
+    appointment_intent = re.search(
+        r"\b(?:je cherche|il me faut|j ai besoin|je veux voir|je veux consulter|"
+        r"je voudrais voir|je voudrais consulter|je souhaite voir|je souhaite consulter|"
+        r"j aimerais voir|j aimerais consulter|trouve moi|trouvez moi)\b",
+        normalized,
+    )
+    if provider and temporal and appointment_intent:
+        return True
+    if provider and temporal and re.search(r"\b(?:quel|quels|quelle|quelles)\b.*\bcreneaux?\b", normalized):
+        return True
+    topic_query = re.match(
+        r"^(?:cardiolog\w*|generalist\w*|medecine generale|medecin\w*|docteur\w*|specialist\w*)\b",
+        normalized,
+    )
+    return bool(provider and temporal and topic_query)
 
 def _format_availability(items: list[dict], filters: dict, daypart: str | None = None) -> str:
     """Présente les disponibilités et les filtres réellement recherchés."""
@@ -167,6 +219,7 @@ def _daypart_from_text(text: str) -> str | None:
     """Reconnaît les périodes de la journée demandées."""
     normalized = unicodedata.normalize("NFKD", text.casefold())
     normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
     if re.search(r"\bmatin\b", normalized):
         return "morning"
     if re.search(r"\bapres\s*midi\b", normalized):
@@ -374,13 +427,16 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
         if slot:
             from src.tools.appointments import request_change
             return request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
-    availability_request = re.search(r"\b(disponibilités|quels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)|créneaux?.{0,15}(?:disponibles|libres))\b", text, re.I)
-    if availability_request:
+    if _is_availability_request(text):
         filters = _availability_filters_from_text(text)
         payload = FUNCTIONS["list_availability"](user, **filters)
         if not payload.get("ok"):
             return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
-        return _finish(_format_availability(payload.get("items", []), filters), stream_final)
+        daypart = _daypart_from_text(text)
+        items = payload.get("items", [])
+        if daypart:
+            items = _filter_availability_daypart(items, daypart)
+        return _finish(_format_availability(items, filters, daypart=daypart), stream_final)
     availability_context = _last_availability_context(history)
     if availability_context:
         selection_index = _selection_index(text)
