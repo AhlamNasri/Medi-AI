@@ -13,7 +13,7 @@ MINIMUMS = {
     "mrr": 0.75,
     "refusal_rate": 1.00,
     "keyword_rate": 0.90,
-    "citation_rate": 0.90,
+    "metadata_integrity_rate": 0.90,
 }
 
 
@@ -49,7 +49,7 @@ def main() -> int:
         return 2
 
     print("Étape 2/2 : évaluation RAG et seuils de qualité", flush=True)
-    metrics = run_evaluation()
+    metrics = run_evaluation("test")
     print(json.dumps(metrics, indent=2, ensure_ascii=False))
     failures = [
         f"{name}={metrics[name]:.3f} (minimum {minimum:.2f})"

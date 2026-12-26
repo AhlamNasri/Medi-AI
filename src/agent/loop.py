@@ -3,12 +3,11 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Iterator
 from typing import Any
 
 from src.agent.registry import FUNCTIONS, tools_for
 from src.llm.client import LLMClient
-from src.obs.tracing import log_tool, start_run
+from src.obs.tracing import log_event, log_tool, request_trace
 from src.security.audit import record as audit_record
 from src.security.injection import wrap_untrusted
 from src.security.permissions import allowed_tools
@@ -20,19 +19,17 @@ from src.security.safety import (
 )
 
 MAX_AGENT_STEPS = 5
+SOCIAL_ONLY = re.compile(
+    r"\s*(?:bonjour|bonsoir|salut|coucou|merci(?: beaucoup)?|au revoir|"
+    r"bonne journée|bonne soirée|ça va|comment allez-vous)[.!?\s]*\s*",
+    re.I,
+)
+SOURCE_CITATION = re.compile(r"\[[^\[\],]+,\s*[^\[\]]+\]")
 EXPLICIT_APPOINTMENT_ID = re.compile(
     r"\b(?:rendez[- ]vous|rdv)\s+"
     r"(?:(?:numéro|n[°o]|id|#)\s*)?(\d+)(?!\s*(?:er|ère|re)\b)",
     re.I,
 )
-
-
-def _safe_stream(llm: Any, messages: list[dict]) -> Iterator[str]:
-    """Convertit un échec de diffusion en message lisible."""
-    try:
-        yield from llm.stream(messages)
-    except Exception:
-        yield "\n\nLa génération de la réponse a été interrompue. Vérifiez Ollama et réessayez."
 
 
 def _audit_denied_record_request(user: dict, text: str) -> None:
@@ -105,7 +102,7 @@ def _call_tool(
         return {"ok": False, "error": "L'outil est temporairement indisponible. Réessayez."}
 
 
-def run_agent(
+def _run_agent(
     user: dict,
     text: str,
     llm: LLMClient | None = None,
@@ -147,6 +144,8 @@ def run_agent(
     )
     messages.append({"role": "user", "content": text})
     available_tools = tools_for(user)
+    document_search_attempted = False
+    tool_called = False
 
     for _ in range(MAX_AGENT_STEPS):
         try:
@@ -161,23 +160,41 @@ def run_agent(
             return {"ok": False, "error": "Le modèle a renvoyé une réponse invalide."}
         calls = message.get("tool_calls") or []
         if not calls:
-            if stream_final and hasattr(llm, "stream"):
-                return {"ok": True, "stream": _safe_stream(llm, messages)}
-            return {"ok": True, "answer": message.get("content", "")}
+            answer = message.get("content", "")
+            needs_document_check = (
+                not tool_called
+                and not SOCIAL_ONLY.fullmatch(text)
+                and not SOURCE_CITATION.search(answer)
+            )
+            if not document_search_attempted and needs_document_check:
+                # Certains petits modèles omettent l'outil documentaire. Vérifie
+                # toute réponse non sourcée une fois dans le RAG.
+                document_search_attempted = True
+                started = time.perf_counter()
+                payload = _call_tool(user, "search_documents", {"query": text}, text)
+                log_tool(
+                    "search_documents_fallback",
+                    int(user.get("id", 0)),
+                    bool(payload.get("ok")),
+                    (time.perf_counter() - started) * 1000,
+                )
+                if payload.get("ok"):
+                    return {"ok": True, "answer": payload.get("answer", answer)}
+                return {"ok": False, "error": payload.get("error", "La recherche documentaire a échoué.")}
+            return {"ok": True, "answer": answer}
 
         messages.append(message)
         for call in calls:
+            tool_called = True
             function = call.get("function") or {}
             name = function.get("name", "")
             arguments = function.get("arguments", {})
             tool_start = time.perf_counter()
             payload = _call_tool(user, name, arguments, text)
+            if name == "search_documents":
+                document_search_attempted = True
             elapsed_ms = (time.perf_counter() - tool_start) * 1000
-            try:
-                with start_run("agent-tool-call"):
-                    log_tool(name or "unknown", int(user.get("id", 0)), bool(payload.get("ok")), elapsed_ms)
-            except Exception:
-                pass
+            log_tool(name or "unknown", int(user.get("id", 0)), bool(payload.get("ok")), elapsed_ms)
             if payload.get("pending"):
                 return {"ok": True, "pending": payload["pending"]}
             messages.append(
@@ -198,3 +215,27 @@ def run_agent(
             "Précisez le rendez-vous ou le créneau souhaité."
         ),
     }
+
+
+def run_agent(
+    user: dict,
+    text: str,
+    llm: LLMClient | None = None,
+    stream_final: bool = False,
+    history: list[dict] | None = None,
+) -> dict:
+    """Trace une requête complète sans enregistrer les messages utilisateur."""
+    started = time.perf_counter()
+    with request_trace("agent-request"):
+        try:
+            result = _run_agent(user, text, llm, stream_final, history)
+        except Exception:
+            result = {"ok": False, "error": "La demande n'a pas pu être traitée. Réessayez."}
+        log_event(
+            "agent_request",
+            bool(result.get("ok")),
+            (time.perf_counter() - started) * 1000,
+            input_chars=len(text),
+            history_messages=len(history or []),
+        )
+        return result

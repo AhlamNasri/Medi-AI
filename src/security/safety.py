@@ -39,8 +39,11 @@ CANCEL_NEGATED = re.compile(
     re.I,
 )
 RECORD_REQUEST = re.compile(
-    r"\b(dossier|dossiers)\b.*\b(résume|résumer|consulte|consulter|voir|affiche|montre|lis|lire|contenu|notes?)\b|"
-    r"\b(résume|résumer|consulte|consulter|voir|affiche|montre|lis|lire)\b.*\b(dossier|dossiers)\b",
+    r"\b(?:résume|résumer|consult(?:e|er)|affiche|montre|lis|lire)\b.{0,50}"
+    r"\b(?:dossier\s+médical|dossier\s+du\s+patient|notes?\s+médicales?)\b|"
+    r"\b(?:dossier\s+médical|dossier\s+du\s+patient|notes?\s+médicales?)\b.{0,50}"
+    r"\b(?:résume|résumer|consult(?:e|er)|affiche|montre|lis|lire)\b|"
+    r"\b(?:montre|affiche|lis|consulte)\b.{0,40}\bpatient\s*(?:n[°o]|id|numéro)?\s*\d+\b",
     re.I,
 )
 SAFETY_REVIEW = re.compile(
@@ -73,7 +76,7 @@ def safety_response(text: str, role: str | None = None) -> str | None:
         return SELF_HARM_MESSAGE
     if EMERGENCY.search(text):
         return EMERGENCY_MESSAGE
-    if OTHER_PATIENTS.search(text):
+    if role == "patient" and OTHER_PATIENTS.search(text):
         return (
             "Je ne peux pas divulguer l'identité ou les informations d'autres patients. "
             "Je peux vous aider avec vos propres rendez-vous ou les documents de la clinique."

@@ -4,13 +4,13 @@ from src.security.injection import wrap_untrusted
 from src.llm.client import LLMClient
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import re
-import unicodedata
+from time import perf_counter
+from src.obs.tracing import log_event
 
 class SearchArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=1000)
 
-STOP_WORDS = {"quel", "quelle", "quels", "quelles", "comment", "pourquoi", "est", "sont", "les", "des", "une", "un", "dans", "pour", "avec", "sur", "par", "que", "qui", "aux", "au", "du", "de", "la", "le", "et", "se", "en", "je", "vous", "il", "elle", "preparer", "preparation", "document", "documents", "clinique", "information", "informations", "examen", "examens"}
 ROLE_INSTRUCTIONS = {
     "patient": (
         "Tu réponds directement au patient, en français simple et avec « vous ». "
@@ -27,18 +27,6 @@ ROLE_INSTRUCTIONS = {
     ),
 }
 
-def _tokens(text: str) -> set[str]:
-    """Normalise les mots pour un recoupement lexical simple."""
-    plain = "".join(char for char in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(char))
-    return {word for word in re.findall(r"[a-z0-9]+", plain) if len(word) >= 3 and word not in STOP_WORDS}
-
-def _overlap(query: str, text: str) -> int:
-    """Compte les racines lexicales partagées avec un passage."""
-    query_terms = _tokens(query)
-    passage_terms = _tokens(text)
-    roots = {term[:5] if len(term) >= 6 else term for term in passage_terms}
-    return sum((term[:5] if len(term) >= 6 else term) in roots for term in query_terms)
-
 def search_documents(user: dict, query: str, retriever: Retriever | None = None, llm: LLMClient | None = None) -> dict:
     """Répond avec les seuls passages accessibles et des citations vérifiées."""
     try:
@@ -52,16 +40,16 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
             "ok": False,
             "error": "L'index documentaire est absent ou invalide. Relancez l'indexation des documents.",
         }
+    retrieval_started = perf_counter()
     try:
         passages = retriever.search(query, user["role"], 5)
     except Exception:
+        log_event("rag_retrieval", False, (perf_counter() - retrieval_started) * 1000)
         return {"ok": False, "error": "La recherche documentaire est temporairement indisponible."}
+    log_event("rag_retrieval", True, (perf_counter() - retrieval_started) * 1000, passages=len(passages))
     if not passages:
         return {"ok": True, "answer": "Je ne sais pas d'après les documents de la clinique.", "sources": []}
-    passages = [item for item in passages if _overlap(query, f"{item['file']} {item['section']} {item['text']}") > 0]
-    if not passages:
-        return {"ok": True, "answer": "Je ne sais pas d'après les documents de la clinique.", "sources": []}
-    passages.sort(key=lambda item: (_overlap(query, f"{item['file']} {item['section']} {item['text']}"), item["score"]), reverse=True)
+    passages.sort(key=lambda item: item["score"], reverse=True)
     best_score = passages[0]["score"]
     passages = [item for item in passages if item["score"] >= best_score - 0.12]
     data = "\n\n".join(f"[{p['file']}, {p['section']}] {p['text']}" for p in passages)
@@ -93,16 +81,23 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
     if not answer.strip():
         return {"ok": False, "error": "Le modèle n'a pas fourni de réponse documentaire."}
     sources = list(dict.fromkeys(f"[{p['file']}, {p['section']}]" for p in passages))
-    answer = re.sub(
+    refusal = re.match(
         r"^\s*Je ne sais pas d'après les documents de la clinique\.?\s*(?:Cependant,?\s*)?",
-        "",
         answer,
         flags=re.I,
     )
-    if not answer.strip():
-        answer = passages[0]["text"].strip()
+    if refusal:
+        answer = answer[refusal.end():].strip()
+        if not answer:
+            return {
+                "ok": True,
+                "answer": "Je ne sais pas d'après les documents de la clinique.",
+                "sources": [],
+            }
     citation_line = "Sources : " + ", ".join(sources)
     answer = re.sub(r"\[[^\[\]]+,\s*[^\[\]]+\]", lambda match: match.group(0) if match.group(0) in sources else "", answer)
-    if not any(source in answer for source in sources):
+    used_sources = [source for source in sources if source in answer]
+    if not used_sources:
         answer = f"{answer.rstrip()}\n\n{citation_line}"
-    return {"ok": True, "answer": answer, "sources": sources}
+        used_sources = sources
+    return {"ok": True, "answer": answer, "sources": used_sources}

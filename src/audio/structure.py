@@ -3,6 +3,7 @@ import re
 from pydantic import ValidationError
 from src.audio.schemas import Report
 from src.llm.client import LLMClient
+from src.obs.tracing import request_trace
 
 CLINICAL_CONTEXT = re.compile(
     r"\b(?:patient(?:e)?s?|consult\w*|motif|examens?|résultats?|suivi|"
@@ -21,13 +22,22 @@ def structure_report(text: str, llm: LLMClient | None = None) -> Report:
     correction = ""
     for _ in range(2):
         try:
-            result = llm.chat([{"role":"user","content":"Extrait un compte rendu JSON avec motif, examens (nom, resultat), suivi. N'invente rien, laisse les absents vides. Transcription : " + text + correction}])
+            with request_trace("report-structure"):
+                result = llm.chat(
+                    [{"role":"user","content":"Extrait un compte rendu. N'invente rien et laisse absents les éléments non dictés. Transcription : " + text + correction}],
+                    format=Report.model_json_schema(),
+                )
         except Exception as exc:
             raise ValueError("Le modèle local n'a pas répondu. Vérifiez qu'Ollama est démarré, puis réessayez.") from exc
         content = result.get("message",{}).get("content","")
         try:
             start, end = content.find("{"), content.rfind("}")
+            if start < 0 or end < start:
+                raise ValueError("Aucun objet JSON n'a été renvoyé.")
             return Report.model_validate_json(content[start:end+1])
-        except (ValidationError, ValueError):
-            correction = "\nJSON invalide, corrige ce schéma Pydantic et renvoie uniquement le JSON."
+        except (ValidationError, ValueError) as exc:
+            correction = (
+                "\nTa réponse précédente ne respecte pas le schéma. Corrige uniquement cette erreur Pydantic : "
+                f"{exc}. Renvoie seulement un objet JSON valide, sans ajouter d'information clinique."
+            )
     raise ValueError("Extraction invalide après deux essais ; saisie manuelle requise")

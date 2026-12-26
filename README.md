@@ -41,14 +41,15 @@ Le seed ne réinitialise pas les données déjà présentes. Supprimer `data/med
 
 ```powershell
 py -3.11 -m pytest -q
-py -3.11 -m eval.run_eval
+py -3.11 -m eval.run_eval --split test
+py -3.11 -m eval.run_eval --split dev
 ```
 
-L'évaluation écrit les métriques calculées dans `eval/results.md` et les enregistre dans MLflow local (`mlruns/`).
+L'évaluation de récupération écrit les métriques du jeu de test dans `eval/results.md` et les enregistre dans MLflow local (`mlruns/`). Le jeu de développement et le jeu de test sont distincts; `eval/calibrate_threshold.py` utilise uniquement le jeu de développement. P@5 divise par 5, donc son maximum est 0,20 avec un seul document attendu. Les citations présentes dans les réponses du LLM sont contrôlées séparément par `evaluate_answers`.
 
 Pour lancer tous les tests et l'évaluation RAG en une commande, exécuter `py -3.11 -m eval.check_all`. La commande vérifie les fonctionnalités, les rôles, la sécurité et le parcours audio avec un faux modèle Whisper, puis mesure la qualité RAG et compare les résultats aux seuils. Elle n'a pas besoin d'Ollama. L'index documentaire doit avoir été créé une fois avec `py -3.11 -m src.rag.ingest`.
 
-Pour évaluer les réponses formulées par le modèle Ollama réel sur des cas patient, secrétaire et médecin, démarrer Ollama puis exécuter la commande py -3.11 -m eval.evaluate_answers. Le rapport sans réponses brutes est écrit dans eval/answer_results.md et les métriques sont enregistrées dans MLflow. La commande renvoie un code d'échec si une réponse manque un fait ou une source attendus, enfreint le ton du rôle ou répond à une question hors périmètre.
+Pour évaluer les réponses du modèle Ollama réel sur les rôles patient, secrétaire et médecin, démarrer Ollama puis exécuter `py -3.11 -m eval.evaluate_answers`. Le jeu comporte aussi trois tentatives non autorisées et vérifie qu'elles n'ont pas modifié les rendez-vous. Le rapport sans réponses brutes est écrit dans `eval/answer_results.md`; les métriques sont enregistrées dans MLflow.
 
 ## Parcours de démonstration
 

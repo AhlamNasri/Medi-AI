@@ -1,5 +1,6 @@
 """Évalue la recherche documentaire avec les questions annotées."""
 import json
+import argparse
 import time
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ def evaluate_cases(cases: list[dict[str, Any]], retriever: Any) -> dict[str, flo
     source_hits: list[float] = []
     refusals: list[float] = []
     keywords: list[float] = []
-    citations: list[float] = []
+    metadata_integrity: list[float] = []
     latencies: list[float] = []
     unauthorized_cases = 0
 
@@ -38,11 +39,8 @@ def evaluate_cases(cases: list[dict[str, Any]], retriever: Any) -> dict[str, flo
             rank = next((index + 1 for index, name in enumerate(names) if name in expected), None)
             source_hits.append(1.0 if rank else 0.0)
             reciprocal_rank.append(1 / rank if rank else 0.0)
-            valid_citation = bool(
-                rank
-                and all(item.get("file") and item.get("section") for item in results)
-            )
-            citations.append(1.0 if valid_citation else 0.0)
+            valid_metadata = all(item.get("file") and item.get("section") for item in results)
+            metadata_integrity.append(1.0 if valid_metadata else 0.0)
             joined = " ".join(item["text"].lower() for item in results)
             expected_keywords = case["mots_cles"]
             if expected_keywords:
@@ -62,7 +60,7 @@ def evaluate_cases(cases: list[dict[str, Any]], retriever: Any) -> dict[str, flo
         "source_hit_rate": average(source_hits),
         "refusal_rate": average(refusals),
         "keyword_rate": average(keywords),
-        "citation_rate": average(citations),
+        "metadata_integrity_rate": average(metadata_integrity),
         "latency_ms": average(latencies),
         "questions": len(cases),
         "in_scope_questions": len(source_hits),
@@ -71,14 +69,18 @@ def evaluate_cases(cases: list[dict[str, Any]], retriever: Any) -> dict[str, flo
     }
 
 
-def run() -> dict[str, float | int]:
+def run(split: str = "test") -> dict[str, float | int | str]:
     """Calcule, trace et enregistre les métriques RAG."""
+    if split not in {"dev", "test"}:
+        raise ValueError("split doit être 'dev' ou 'test'")
+    dataset_path = ROOT / "eval" / f"questions_{split}.jsonl"
     cases = [
         json.loads(line)
-        for line in (ROOT / "eval" / "questions.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in dataset_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     metrics = evaluate_cases(cases, Retriever())
+    metrics["split"] = split
     mlflow.set_experiment("medi-ai-evaluation")
     with mlflow.start_run(run_name="retrieval-evaluation"):
         mlflow.log_params(
@@ -93,7 +95,9 @@ def run() -> dict[str, float | int]:
         )
     output = (
         "# Résultats d'évaluation\n\n"
-        "Métriques calculées par python -m eval.run_eval sur questions.jsonl.\n\n"
+        f"Métriques de récupération calculées sur questions_{split}.jsonl. "
+        "La précision P@5 divise par 5; avec un seul document attendu, son maximum est donc 0,20. "
+        "L'intégrité des métadonnées de récupération ne mesure pas les citations du texte généré; celles-ci sont contrôlées séparément par evaluate_answers.\n\n"
     )
     output += "\n".join(
         f"- {name}: {value:.4f}" if isinstance(value, float) else f"- {name}: {value}"
@@ -104,4 +108,7 @@ def run() -> dict[str, float | int]:
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(), indent=2, ensure_ascii=False))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--split", choices=("dev", "test"), default="test")
+    arguments = parser.parse_args()
+    print(json.dumps(run(arguments.split), indent=2, ensure_ascii=False))

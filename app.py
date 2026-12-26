@@ -66,12 +66,9 @@ else:
         with st.chat_message("user"): st.markdown(prompt)
         with st.chat_message("assistant"):
             with st.spinner("Medi AI réfléchit…"):
-                result = run_agent(user, prompt, stream_final=True, history=previous_messages)
-                if result.get("stream"):
-                    answer = st.write_stream(result["stream"])
-                else:
-                    answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
-                    st.markdown(answer)
+                result = run_agent(user, prompt, stream_final=False, history=previous_messages)
+                answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
+                st.markdown(answer)
                 st.session_state.messages.append({"role":"assistant","content":answer})
                 if result.get("pending"):
                     st.session_state.pending_action = result["pending"]
@@ -81,6 +78,7 @@ else:
             "book": "Confirmez-vous cette réservation ?",
             "cancel": "Confirmez-vous cette annulation ?",
             "reschedule": "Confirmez-vous ce déplacement ?",
+            "save_report": "Confirmez-vous l'enregistrement de ce compte rendu ?",
         }
         st.warning(
             f"{action_labels.get(pending.get('action'), 'Confirmez-vous cette action ?')}\n\n"
@@ -99,33 +97,93 @@ else:
     if user["role"] == "medecin":
         st.divider()
         st.subheader("Compte rendu dicté")
-        st.caption("Importez un audio, relisez la transcription, puis validez le compte rendu.")
-        audio = st.file_uploader("Importer un audio", type=["wav","mp3","m4a","webm"])
-        if audio and st.button("Transcrire"):
+        st.caption("Enregistrez ou importez un audio, corrigez le texte, puis relisez les champs avant l'enregistrement.")
+        audio = st.file_uploader("Importer un audio", type=["wav","mp3","m4a","webm"], key="report_audio_upload")
+        recorded_audio = st.audio_input("Enregistrer une dictée", key="report_audio_recording")
+        if st.button("Transcrire l'audio") and (audio or recorded_audio):
             from src.audio.transcribe import transcribe
-            st.session_state.transcript = transcribe(audio.getvalue())
+            try:
+                audio_source = recorded_audio or audio
+                st.session_state.transcript = transcribe(audio_source.getvalue())
+                st.session_state.report_json = None
+                st.session_state.report_request_key = None
+            except ValueError as exc:
+                st.error(str(exc))
         transcript = st.text_area("Transcription modifiable", value=st.session_state.get("transcript", ""), height=160)
         if st.button("Structurer le compte rendu") and transcript.strip():
             from src.audio.structure import structure_report
-            st.session_state.pop("report_json", None)
             try:
                 with st.spinner("Vérification et structuration en cours…"):
                     st.session_state.report_json = structure_report(transcript).model_dump()
+                    st.session_state.report_manual = False
+                    st.session_state.report_request_key = None
             except ValueError as exc:
                 st.error(str(exc))
-            except Exception as exc:
-                st.error(f"Impossible de structurer ce compte rendu ({type(exc).__name__}). Corrigez la transcription ou réessayez.")
-        if st.session_state.get("report_json"):
-            report = st.session_state.report_json
-            st.json(report)
-            with st.form("save_report"):
-                patient_id = st.number_input("ID patient", min_value=1, step=1)
-                save = st.form_submit_button("Valider et enregistrer")
-            if save:
-                import json
-                from datetime import datetime
-                from src.db.database import connect
-                with connect() as db:
-                    doctor = db.execute("SELECT id FROM doctors WHERE user_id=?", (user["id"],)).fetchone()
-                    db.execute("INSERT INTO reports(patient_id,doctor_id,motif,examens_json,suivi,created_at) VALUES(?,?,?,?,?,?)", (patient_id,doctor["id"],report["motif"],json.dumps(report["examens"],ensure_ascii=False),report.get("suivi"),datetime.now().isoformat(timespec="seconds")))
-                st.success("Compte rendu enregistré.")
+            except Exception:
+                st.error("La structuration a échoué. Corrigez la transcription ou saisissez les champs manuellement.")
+                st.session_state.report_manual = True
+        if st.button("Saisir les champs manuellement"):
+            st.session_state.report_json = {"motif": "", "examens": [], "suivi": None}
+            st.session_state.report_manual = True
+            st.session_state.report_request_key = None
+        report = st.session_state.get("report_json")
+        if report is not None:
+            import json
+            from uuid import uuid4
+            from pydantic import ValidationError
+            from src.audio.schemas import Report
+            from src.tools.records import search_patients
+            from src.tools.reports import save_report
+
+            patients_result = search_patients(user)
+            patients = patients_result.get("items", []) if patients_result.get("ok") else []
+            if not patients:
+                st.error(patients_result.get("error", "Aucun patient disponible."))
+            else:
+                patient_ids = [int(item["id"]) for item in patients]
+                patient_names = {int(item["id"]): item["full_name"] for item in patients}
+                with st.form("save_report_form"):
+                    patient_id = st.selectbox(
+                        "Patient",
+                        patient_ids,
+                        format_func=lambda patient_key: f"{patient_names[patient_key]} (ID {patient_key})",
+                    )
+                    motif = st.text_input("Motif", value=report.get("motif", ""))
+                    exams_json = st.text_area(
+                        "Examens (JSON modifiable)",
+                        value=json.dumps(report.get("examens", []), ensure_ascii=False, indent=2),
+                        height=160,
+                        help='Format attendu : [{"nom": "ECG", "resultat": "normal"}]',
+                    )
+                    suivi = st.text_area("Suivi", value=report.get("suivi") or "")
+                    save = st.form_submit_button("Valider et enregistrer")
+                if save:
+                    try:
+                        exams = json.loads(exams_json)
+                        validated = Report.model_validate({"motif": motif, "examens": exams, "suivi": suivi or None})
+                        fingerprint = json.dumps(
+                            [patient_id, validated.model_dump()], ensure_ascii=False, sort_keys=True
+                        )
+                        if st.session_state.get("report_fingerprint") != fingerprint:
+                            st.session_state.report_request_key = str(uuid4())
+                            st.session_state.report_fingerprint = fingerprint
+                        saved = save_report(
+                            user,
+                            patient_id=patient_id,
+                            motif=validated.motif,
+                            examens=[exam.model_dump() for exam in validated.examens],
+                            suivi=validated.suivi,
+                            request_key=st.session_state.report_request_key,
+                            confirmed=True,
+                        )
+                        if saved["ok"]:
+                            st.success(
+                                "Compte rendu enregistré pour "
+                                f"{patient_names[patient_id]} (n° {saved['report_id']})."
+                                if not saved.get("already_saved")
+                                else f"Compte rendu déjà enregistré pour {patient_names[patient_id]}."
+                            )
+                        else:
+                            st.error(saved["error"])
+                    except (json.JSONDecodeError, ValidationError) as exc:
+                        st.error(f"Compte rendu invalide : {exc}")

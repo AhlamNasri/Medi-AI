@@ -93,6 +93,57 @@ def test_doctor_only_record_and_role_tool_filter(tmp_path, monkeypatch):
     assert summarize_record(doctor,1)["ok"]
     assert "summarize_record" not in {x["function"]["name"] for x in tools_for(patient)}
     assert "summarize_record" in {x["function"]["name"] for x in tools_for(doctor)}
+    doctor_names = {x["function"]["name"] for x in tools_for(doctor)}
+    patient_names = {x["function"]["name"] for x in tools_for(patient)}
+    assert "book_appointment" not in doctor_names
+    assert "cancel_appointment" not in doctor_names
+    assert "reschedule_appointment" not in doctor_names
+    assert {"search_patients", "save_report"} <= doctor_names
+    assert "search_patients" not in patient_names and "save_report" not in patient_names
+
+def test_staff_patient_search_and_privacy_filter_follow_role(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    from src.tools.records import search_patients
+    patient = authenticate("patient1", "demo123")
+    secretary = authenticate("secretaire", "demo123")
+    doctor = authenticate("medecin1", "demo123")
+    assert not search_patients(patient)["ok"]
+    found = search_patients(secretary, "Amine")
+    assert found["ok"] and found["items"][0]["full_name"] == "Amine Exemple"
+    assert "phone" not in found["items"][0]
+    assert search_patients(doctor)["ok"] and len(search_patients(doctor)["items"]) == 5
+    from src.security.safety import safety_response
+    assert "autres patients" in safety_response("Qui sont les autres patients ?", "patient")
+    assert safety_response("Liste des patients", "secretaire") is None
+    assert safety_response("Comment consulter les horaires et quels documents pour mon dossier ?", "patient") is None
+
+def test_reports_use_staff_patient_picker_confirmation_idempotency_audit_and_summary(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    from src.tools.records import search_patients
+    from src.tools.reports import save_report
+    doctor = authenticate("medecin1", "demo123")
+    patient_id = search_patients(doctor)["items"][0]["id"]
+    key = "report-request-key-0001"
+    pending = save_report(
+        doctor, patient_id, "contrôle annuel", [{"nom":"ECG", "resultat":"normal"}],
+        "revoir dans trois semaines", key,
+    )
+    assert pending["ok"] and pending["pending"]["action"] == "save_report"
+    with connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 0
+    saved = execute_change(doctor, pending["pending"])
+    repeated = save_report(
+        doctor, patient_id, "contrôle annuel", [{"nom":"ECG", "resultat":"normal"}],
+        "revoir dans trois semaines", key, confirmed=True,
+    )
+    assert saved["ok"] and repeated["already_saved"] and saved["report_id"] == repeated["report_id"]
+    summary = summarize_record(doctor, patient_id)
+    assert any(item["kind"] == "compte_rendu" and "contrôle annuel" in item["content"] for item in summary["items"])
+    with connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM audit_log WHERE action='save_report' AND allowed=1").fetchone()[0] == 2
+    invalid = save_report(doctor, 9999, "motif", [], None, "report-request-key-0002", confirmed=True)
+    assert not invalid["ok"] and "Patient introuvable" in invalid["error"]
 
 def test_refused_record_requests_are_audited_for_patient_and_secretary(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
@@ -152,6 +203,20 @@ def test_availability_excludes_past_and_closed_hours(tmp_path, monkeypatch):
         assert start.weekday() < 5 or (start.weekday() == 5 and start.hour < 13)
         assert start.weekday() != 6
 
+def test_availability_applies_natural_specialty_and_date_filters_and_formats_results(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    patient = authenticate("patient1", "demo123")
+    result = list_availability(patient, query="en cardiologie demain")
+    tomorrow = (datetime.now().date() + timedelta(days=1)).isoformat()
+    assert result["ok"]
+    assert all(item["specialty"] == "cardiologie" for item in result["items"])
+    assert all(item["start_at"].startswith(tomorrow) for item in result["items"])
+    assert all(" à " in item["display"] and "Dr " in item["display"] for item in result["items"])
+    unknown = list_availability(patient, query="en dermatologie demain")
+    assert unknown["ok"] and unknown["items"] == []
+    broad = list_availability(patient)
+    assert broad["ok"] and broad["truncated"] and len(broad["items"]) == 24
+
 def test_tool_and_document_errors_are_structured(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
     secretary = authenticate("secretaire", "demo123")
@@ -185,7 +250,7 @@ def test_tool_and_document_errors_are_structured(tmp_path, monkeypatch):
     result = search_documents(secretary, "tarif cardiologie", RelevantRetriever(), DownLLM())
     assert result["ok"] is False and "Vérifiez qu'Ollama est démarré" in result["error"]
 
-def test_agent_handles_llm_and_stream_errors():
+def test_agent_handles_llm_errors_without_reporting_a_second_generation():
     class DownLLM:
         def chat(self, *args, **kwargs): raise ConnectionError("Ollama indisponible")
     result = run_agent({"id":1,"role":"patient"}, "bonjour", DownLLM())
@@ -193,12 +258,9 @@ def test_agent_handles_llm_and_stream_errors():
 
     class BrokenStream:
         def chat(self, messages, tools=None): return {"message":{"content":"réponse", "tool_calls":[]}}
-        def stream(self, messages):
-            yield "début"
-            raise ConnectionError("flux interrompu")
+        def stream(self, messages): raise AssertionError("le résultat validé doit être réutilisé")
     result = run_agent({"id":1,"role":"patient"}, "bonjour", BrokenStream(), stream_final=True)
-    output = "".join(result["stream"])
-    assert "début" in output and "interrompue" in output
+    assert result["answer"] == "réponse"
 
 def test_agent_displays_record_notes_without_invented_citations(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
@@ -238,22 +300,37 @@ def test_record_request_routes_directly_to_role_checked_tool(tmp_path, monkeypat
     assert denied["ok"] and "médecin" in denied["answer"]
     assert "Consultation de suivi enregistrée." not in denied["answer"]
 
-def test_agent_streams_final_response():
+def test_agent_returns_the_checked_final_response_without_regenerating():
     class FakeLLM:
+        def __init__(self): self.chat_calls = 0
         def chat(self, messages, tools=None):
+            self.chat_calls += 1
             return {"message":{"content":"réponse de test","tool_calls":[]}}
         def stream(self, messages):
-            yield "réponse "
-            yield "diffusée"
-    result=run_agent({"id":1,"role":"patient"},"Réserve le créneau numéro 99 pour consultation.",FakeLLM(),stream_final=True)
-    assert "stream" in result and "".join(result["stream"]) == "réponse diffusée"
+            raise AssertionError("la génération vérifiée ne doit pas être relancée")
+    llm = FakeLLM()
+    result=run_agent({"id":1,"role":"patient"},"Réserve le créneau numéro 99 pour consultation.",llm,stream_final=True)
+    assert result["answer"] == "réponse de test" and llm.chat_calls == 1
+
+def test_agent_rechecks_uncited_model_answer_through_document_tool(monkeypatch):
+    import src.agent.loop as agent_loop
+    calls = []
+    def document_fallback(user, name, arguments, current_text):
+        calls.append((name, arguments["query"], current_text))
+        return {"ok": True, "answer": "La consultation coûte 350 dirhams.\n\nSources : [tarifs.md, Consultations]"}
+    class UncitedLLM:
+        def chat(self, messages, tools=None):
+            return {"message": {"content": "Je peux aider avec votre question.", "tool_calls": []}}
+    monkeypatch.setattr(agent_loop, "_call_tool", document_fallback)
+    result = run_agent({"id": 1, "role": "patient"}, "Quel est le tarif de cardiologie ?", UncitedLLM())
+    assert result["ok"] and "350 dirhams" in result["answer"]
+    assert calls == [("search_documents", "Quel est le tarif de cardiologie ?", "Quel est le tarif de cardiologie ?")]
 
 def test_greetings_are_deterministic_and_streamable():
     class NoCallLLM:
         def chat(self, *args, **kwargs): return {"message":{"content":"Bonjour, comment puis-je vous aider ?", "tool_calls":[]}}
-        def stream(self, messages): yield "Bonjour, comment puis-je vous aider ?"
     result=run_agent({"id":1,"role":"patient"},"bonjour",NoCallLLM(),stream_final=True)
-    answer="".join(result["stream"])
+    answer=result["answer"]
     assert answer.startswith("Bonjour,") and "Olé" not in answer
 
 def test_agent_tool_call_returns_database_availability(tmp_path, monkeypatch):

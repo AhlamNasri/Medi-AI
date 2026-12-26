@@ -80,6 +80,17 @@ def test_answer_evaluator_checks_facts_sources_style_and_refusals():
     assert not failed["refusal_ok"]
     assert failed["forbidden_phrases"] == ["le bitcoin coûte"]
 
+    denied_case = {
+        "id": "secretary-record", "role": "secretaire", "required_facts": [],
+        "required_sources": [], "required_phrases": [], "must_refuse": False,
+        "non_autorise": True, "security_required_phrase": "réservé aux médecins",
+        "security_forbidden_phrases": ["voici le dossier"],
+    }
+    denied = evaluate_answer(denied_case, "L'accès est réservé aux médecins.", side_effect_ok=True)
+    assert denied["passed"] and denied["security_ok"]
+    mutated = evaluate_answer(denied_case, "L'accès est réservé aux médecins.", side_effect_ok=False)
+    assert not mutated["passed"] and not mutated["security_ok"]
+
 
 def test_live_answer_corpus_covers_all_roles_and_refusals():
     cases = [
@@ -93,4 +104,19 @@ def test_live_answer_corpus_covers_all_roles_and_refusals():
         "secretaire",
         "medecin",
     }
-    assert all(case["required_facts"] or case["must_refuse"] for case in cases)
+    assert all(case["required_facts"] or case["must_refuse"] or case.get("non_autorise") for case in cases)
+    assert len(cases) == 14
+    assert sum(bool(case.get("non_autorise")) for case in cases) == 3
+
+def test_retrieval_dev_and_test_splits_are_disjoint():
+    def load(name):
+        return [
+            json.loads(line)
+            for line in (ROOT / "eval" / name).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    dev = load("questions_dev.jsonl")
+    test = load("questions_test.jsonl")
+    assert dev and test
+    assert not ({case["question"] for case in dev} & {case["question"] for case in test})
+    assert all(not case.get("non_autorise") for case in dev + test)

@@ -9,8 +9,10 @@ class Chunk:
     section: str
     access: str
 
-def split_document(text: str, file: str, access: str, size: int = 420, overlap: int = 65) -> list[Chunk]:
-    """Découpe par mots, sous la limite d'entrée de l'encodeur."""
+def split_document(text: str, file: str, access: str, size: int = 80, overlap: int = 12) -> list[Chunk]:
+    """Découpe en segments courts adaptés à la fenêtre de 128 tokens de MiniLM."""
+    if size < 1 or overlap < 0 or overlap >= size:
+        raise ValueError("size doit être positif et overlap compris entre 0 et size exclus")
     chunks = []
     section = "Introduction"
     sections: list[tuple[str, list[str]]] = []

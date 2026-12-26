@@ -29,6 +29,7 @@ class RescheduleArgs(StrictArgs):
 
 
 class AvailabilityArgs(StrictArgs):
+    query: str | None = None
     specialty: str | None = None
     doctor_id: int | None = None
     date_from: str | None = None
@@ -90,8 +91,41 @@ def _format_slot(slot: dict) -> str:
     return f"{stamp} avec {slot['doctor_name']} ({slot['specialty']})"
 
 
+def _normalized(value: str) -> str:
+    """Normalise accents et casse pour les contraintes textuelles de dates/spécialités."""
+    import unicodedata
+    return "".join(
+        char for char in unicodedata.normalize("NFKD", value.lower())
+        if not unicodedata.combining(char)
+    )
+
+
+def _query_date(query: str) -> str | None:
+    """Convertit les formulations de date courantes en date ISO locale."""
+    from datetime import date, timedelta
+    normalized = _normalized(query)
+    today = date.today()
+    if "demain" in normalized:
+        return (today + timedelta(days=1)).isoformat()
+    if "aujourd'hui" in query.lower() or "aujourd hui" in normalized:
+        return today.isoformat()
+    weekdays = {
+        "lundi": 0, "mardi": 1, "mercredi": 2, "jeudi": 3,
+        "vendredi": 4, "samedi": 5, "dimanche": 6,
+    }
+    for label, weekday in weekdays.items():
+        if label in normalized and ("prochain" in normalized or "prochaine" in normalized):
+            delta = (weekday - today.weekday()) % 7 or 7
+            return (today + timedelta(days=delta)).isoformat()
+    match = __import__("re").search(r"\b(\d{4}-\d{2}-\d{2})\b", query)
+    if match:
+        return match.group(1)
+    return None
+
+
 def list_availability(
     user: dict,
+    query: str | None = None,
     specialty: str | None = None,
     doctor_id: int | None = None,
     date_from: str | None = None,
@@ -100,12 +134,33 @@ def list_availability(
     """Liste uniquement les créneaux libres à venir pendant les heures d'ouverture."""
     try:
         filters = AvailabilityArgs(
+            query=query,
             specialty=specialty,
             doctor_id=doctor_id,
             date_from=date_from,
             date_to=date_to,
         )
+        if filters.query:
+            detected_date = _query_date(filters.query)
+            if detected_date and not filters.date_from:
+                filters.date_from = detected_date
+                filters.date_to = detected_date
         now = datetime.now().isoformat(timespec="minutes")
+        specialty_filter = filters.specialty
+        if filters.query:
+            normalized_query = _normalized(filters.query)
+            with connect() as db:
+                specialties = [row[0] for row in db.execute("SELECT DISTINCT specialty FROM doctors").fetchall()]
+            if not specialty_filter:
+                specialty_filter = next(
+                    (name for name in specialties if _normalized(name) in normalized_query),
+                    None,
+                )
+            unknown_specialty = __import__("re").search(r"\ben\s+([\wà-ÿ-]+)", normalized_query)
+            if not specialty_filter and unknown_specialty:
+                requested = unknown_specialty.group(1)
+                if requested not in {_normalized(name) for name in specialties}:
+                    return {"ok": True, "items": [], "total": 0, "truncated": False}
         query = (
             "SELECT s.id,s.start_at,d.id AS doctor_id,d.full_name,d.specialty "
             "FROM slots s JOIN doctors d ON d.id=s.doctor_id "
@@ -113,7 +168,7 @@ def list_availability(
         )
         params: list = [now]
         for column, value, operator in (
-            ("d.specialty", filters.specialty, "="),
+            ("d.specialty", specialty_filter, "="),
             ("d.id", filters.doctor_id, "="),
             ("date(s.start_at)", filters.date_from, ">="),
             ("date(s.start_at)", filters.date_to, "<="),
@@ -127,8 +182,16 @@ def list_availability(
             dict(row)
             for row in rows
             if _valid_start(row["start_at"])
-        ][:8]
-        return {"ok": True, "items": items}
+        ]
+        total = len(items)
+        visible = items[:24]
+        for item in visible:
+            item["display"] = _format_slot({
+                "start_at": item["start_at"],
+                "doctor_name": item["full_name"],
+                "specialty": item["specialty"],
+            })
+        return {"ok": True, "items": visible, "total": total, "truncated": total > len(visible)}
     except ValidationError as exc:
         return {"ok": False, "error": f"Arguments de disponibilités invalides : {exc}"}
     except sqlite3.Error:
@@ -333,6 +396,17 @@ def request_change(
 def execute_change(user: dict, pending: dict) -> dict:
     """Exécute une réservation, annulation ou déplacement après le clic."""
     action = pending.get("action")
+    if action == "save_report":
+        from src.tools.reports import save_report
+        return save_report(
+            user,
+            patient_id=int(pending.get("patient_id", 0)),
+            motif=str(pending.get("motif", "")),
+            examens=pending.get("examens", []),
+            suivi=pending.get("suivi"),
+            request_key=pending.get("request_key"),
+            confirmed=True,
+        )
     if action == "book":
         return _commit_booking(user, pending)
     checked = request_change(
