@@ -1,7 +1,9 @@
 """Boucle manuelle de tool calling, limitée à cinq tours."""
 import json
+import inspect
 import re
 import time
+import unicodedata
 from datetime import datetime
 from src.agent.registry import FUNCTIONS, tools_for
 from src.llm.client import LLMClient
@@ -73,6 +75,28 @@ def _finish(answer: str, stream_final: bool) -> dict:
         words=answer.split(" ")
         return {"ok": True, "stream": iter([word + (" " if i < len(words)-1 else "") for i,word in enumerate(words)])}
     return {"ok": True, "answer": answer}
+
+def _has_unrouted_action_intent(text: str) -> bool:
+    """Repère les demandes d'action que les routes déterministes ne traitent pas."""
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    # Une question de procédure reste une question documentaire.
+    if re.match(r"^(?:comment|pourquoi|que faire pour)\b", normalized):
+        return False
+    request = re.search(
+        r"\b(?:il me faut|j ai besoin de|je cherche|je voudrais|j aimerais|je souhaite|"
+        r"je veux|peux tu me trouver|pourrais tu me trouver)\b",
+        normalized,
+    )
+    care_target = re.search(r"\b(?:rendez vous|rdv|creneau|medecin|cardiologue|specialiste)\b", normalized)
+    future_time = re.search(
+        r"\b(?:demain|apres demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|"
+        r"semaine prochaine|semaine|mois prochain|\d{1,2}[ /-]\d{1,2})\b",
+        normalized,
+    )
+    explicit_action = re.search(r"\b(?:reserv\w*|annul\w*|deplac\w*|report\w*|prend\w*)\b", normalized)
+    return bool((request and care_target and future_time) or (explicit_action and care_target))
 
 def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
     """Exécute une conversation courte et retourne éventuelles confirmations."""
@@ -162,7 +186,9 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
                 "et voir ou gérer vos propres rendez-vous."
             )
         return _finish(answer, stream_final)
-    action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|voir mes rendez-vous|affiche mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b|\b(?:je veux|je voudrais|je souhaite).{0,35}\b(?:rendez-vous|rdv|créneau)\b", text, re.I)
+    how_to_question = re.match(r"\s*(?:comment|pourquoi|que faire pour)\b", text, re.I)
+    action_request = not how_to_question and bool(re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|voir mes rendez-vous|affiche mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b|\b(?:je veux|je voudrais|je souhaite).{0,35}\b(?:rendez-vous|rdv|créneau)\b", text, re.I))
+    action_request = action_request or _has_unrouted_action_intent(text)
     greeting = re.fullmatch(r"\s*(?:bonjour|salut|bonsoir|merci|au revoir)[!.\s]*", text, re.I)
     if greeting:
         normalized = text.strip().lower().rstrip("!.")
@@ -184,6 +210,9 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
     for _ in range(5):
         try:
             result = llm.chat(messages, tools_for(user))
+        except Exception as exc:
+            return {"ok":False,"error":f"Service LLM indisponible : {type(exc).__name__}"}
+        try:
             message = result["message"]
             calls = message.get("tool_calls") or []
             if not calls:
@@ -193,13 +222,29 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
             messages.append(message)
             for call in calls:
                 fn = call["function"]; name=fn["name"]; args=fn.get("arguments",{})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        return _finish("Arguments d'outil invalides : JSON illisible.", stream_final)
+                if not isinstance(args, dict):
+                    return _finish("Arguments d'outil invalides : un objet est attendu.", stream_final)
                 tool_start=time.perf_counter()
                 if name not in allowed_tools(user["role"]):
                     payload={"ok":False,"error":"Outil non autorisé"}
-                elif name in {"cancel_appointment","reschedule_appointment"}:
-                    payload=FUNCTIONS[name](user, "cancel" if name.startswith("cancel") else "reschedule", **args)
                 else:
-                    payload=FUNCTIONS[name](user, **args)
+                    try:
+                        if name in {"cancel_appointment","reschedule_appointment"}:
+                            tool_args = {"action": "cancel" if name.startswith("cancel") else "reschedule", **args}
+                            inspect.signature(FUNCTIONS[name]).bind(user, **tool_args)
+                            payload=FUNCTIONS[name](user, **tool_args)
+                        else:
+                            inspect.signature(FUNCTIONS[name]).bind(user, **args)
+                            payload=FUNCTIONS[name](user, **args)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        payload={"ok":False,"error":"Arguments d'outil invalides"}
+                    except Exception:
+                        payload={"ok":False,"error":"L'outil n'a pas pu traiter la demande"}
                 elapsed=(time.perf_counter()-tool_start)*1000
                 with start_run("agent-tool-call"):
                     log_tool(name, int(user["id"]), bool(payload.get("ok")), elapsed)
@@ -227,6 +272,6 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
             # confirmations returned directly; only the UI can execute them.
             pending = [json.loads(m["content"].split("\n",1)[1].rsplit("\n<",1)[0]) for m in messages if m.get("role")=="tool" and '"pending"' in m.get("content","")]
             if pending: return {"ok":True,"pending":pending[-1]["pending"]}
-        except Exception as exc:
-            return {"ok":False,"error":f"Service LLM indisponible ou appel invalide : {type(exc).__name__}"}
+        except (KeyError, TypeError, AttributeError) as exc:
+            return {"ok":False,"error":f"Réponse LLM invalide : {type(exc).__name__}"}
     return {"ok":False,"error":"Limite de cinq appels d'outils atteinte"}
