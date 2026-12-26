@@ -69,8 +69,12 @@ def _ensure_demo_slots(db) -> None:
     doctors = db.execute("SELECT id FROM doctors ORDER BY id").fetchall()
     start = datetime.now().replace(minute=0, second=0, microsecond=0) + timedelta(days=1)
     for day in range(30):
+        slot_day = (start + timedelta(days=day)).date()
+        if slot_day.weekday() == 6:
+            continue
         for doctor in doctors:
-            for hour in (9, 10, 11, 14, 15, 16):
+            hours = (9, 10, 11, 12) if slot_day.weekday() == 5 else (9, 10, 11, 14, 15, 16)
+            for hour in hours:
                 slot_time = (start + timedelta(days=day)).replace(hour=hour)
                 db.execute(
                     "INSERT OR IGNORE INTO slots(doctor_id,start_at) VALUES(?,?)",
@@ -97,6 +101,9 @@ def _refresh_expired_demo_appointments(db) -> None:
     for row in rows:
         new_slot = db.execute(
             "SELECT id FROM slots WHERE doctor_id=? AND is_booked=0 AND start_at>? "
+            "AND strftime('%w',start_at)!='0' "
+            "AND ((strftime('%w',start_at)='6' AND time(start_at)>='09:00:00' AND time(start_at)<'13:00:00') "
+            "OR (strftime('%w',start_at) BETWEEN '1' AND '5' AND time(start_at)>='08:30:00' AND time(start_at)<'18:00:00')) "
             "ORDER BY start_at LIMIT 1",
             (row["doctor_id"], now),
         ).fetchone()

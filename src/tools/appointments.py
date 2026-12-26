@@ -1,5 +1,7 @@
 """Outils de rendez-vous avec contrôles de rôle et de propriété."""
-from datetime import datetime
+from datetime import date, datetime, time
+import unicodedata
+import sqlite3
 from pydantic import BaseModel, Field, ValidationError
 from src.db.database import connect
 from src.security.audit import record
@@ -26,9 +28,40 @@ def _patient_id(user: dict, requested: int | None) -> int:
         if row is None or (requested is not None and requested != row["id"]):
             raise PermissionError("Patient non autorisé")
         return int(row["id"])
-    if user["role"] == "secretaire" and requested:
-        return requested
+    if user["role"] == "secretaire" and requested is not None:
+        with connect() as db:
+            row = db.execute("SELECT id FROM patients WHERE id=?", (requested,)).fetchone()
+        if row is None:
+            raise ValueError("Patient introuvable")
+        return int(row["id"])
     raise PermissionError("Action réservée au patient ou au secrétariat")
+
+def _normalize_specialty(value: str) -> str:
+    """Compare une spécialité sans tenir compte des accents ni de la casse."""
+    decomposed = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+def _valid_slot_time(value: str) -> bool:
+    """Vérifie les horaires d'ouverture sans supprimer le créneau."""
+    try:
+        slot = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    if slot.weekday() == 6:
+        return False
+    clock = slot.time()
+    if slot.weekday() == 5:
+        return time(9, 0) <= clock < time(13, 0)
+    return time(8, 30) <= clock < time(18, 0)
+
+def _valid_date_filters(date_from: str | None, date_to: str | None) -> bool:
+    """Valide les filtres de date ISO et leur ordre."""
+    try:
+        start = date.fromisoformat(date_from) if date_from is not None else None
+        end = date.fromisoformat(date_to) if date_to is not None else None
+    except (TypeError, ValueError):
+        return False
+    return start is None or end is None or start <= end
 
 def list_availability(user: dict, specialty: str | None = None, doctor_id: int | None = None, date_from: str | None = None, date_to: str | None = None) -> dict:
     """Liste les créneaux libres selon les filtres fournis."""
@@ -36,14 +69,20 @@ def list_availability(user: dict, specialty: str | None = None, doctor_id: int |
         filters = AvailabilityArgs(specialty=specialty, doctor_id=doctor_id, date_from=date_from, date_to=date_to)
     except ValidationError as exc:
         return {"ok":False,"error":str(exc)}
+    if not _valid_date_filters(filters.date_from, filters.date_to):
+        return {"ok": False, "error": "Dates invalides; utilisez le format AAAA-MM-JJ et vérifiez leur ordre."}
     query = "SELECT s.id,s.start_at,d.id AS doctor_id,d.full_name,d.specialty FROM slots s JOIN doctors d ON d.id=s.doctor_id WHERE s.is_booked=0"
     params: list = []
-    for col, value, op in (("d.specialty", filters.specialty, "="), ("d.id", filters.doctor_id, "="), ("date(s.start_at)", filters.date_from, ">="), ("date(s.start_at)", filters.date_to, "<=")):
+    for col, value, op in (("d.id", filters.doctor_id, "="), ("date(s.start_at)", filters.date_from, ">="), ("date(s.start_at)", filters.date_to, "<=")):
         if value is not None:
             query += f" AND {col}{op}?"; params.append(value)
     with connect() as db:
-        rows = db.execute(query + " ORDER BY s.start_at LIMIT 8", params).fetchall()
-    return {"ok": True, "items": [dict(x) for x in rows]}
+        rows = db.execute(query + " AND s.start_at>? ORDER BY s.start_at", [*params, datetime.now().isoformat(timespec="seconds")]).fetchall()
+    items = [dict(row) for row in rows if _valid_slot_time(row["start_at"])]
+    if filters.specialty is not None:
+        wanted = _normalize_specialty(filters.specialty)
+        items = [item for item in items if _normalize_specialty(item["specialty"]) == wanted]
+    return {"ok": True, "items": items[:8]}
 
 def list_appointments(user: dict) -> dict:
     """Liste les rendez-vous autorisés au rôle connecté."""
@@ -64,12 +103,18 @@ def book_appointment(user: dict, slot_id: int, reason: str, patient_id: int | No
         args = BookArgs(slot_id=slot_id, reason=reason, patient_id=patient_id)
         pid = _patient_id(user, args.patient_id)
         with connect() as db:
-            slot = db.execute("SELECT id FROM slots WHERE id=? AND is_booked=0", (args.slot_id,)).fetchone()
+            slot = db.execute("SELECT id,start_at FROM slots WHERE id=? AND is_booked=0", (args.slot_id,)).fetchone()
             if not slot: return {"ok": False, "error": "Créneau indisponible"}
+            if slot["start_at"] <= datetime.now().isoformat(timespec="seconds") or not _valid_slot_time(slot["start_at"]):
+                return {"ok": False, "error": "Ce créneau est passé ou hors des horaires d'ouverture"}
+            updated = db.execute("UPDATE slots SET is_booked=1 WHERE id=? AND is_booked=0", (args.slot_id,))
+            if updated.rowcount != 1:
+                return {"ok": False, "error": "Créneau indisponible"}
             cur = db.execute("INSERT INTO appointments(slot_id,patient_id,status,reason,created_at) VALUES(?,?,'active',?,?)", (args.slot_id,pid,args.reason,datetime.now().isoformat(timespec="seconds")))
-            db.execute("UPDATE slots SET is_booked=1 WHERE id=?", (args.slot_id,))
         return {"ok": True, "appointment_id": cur.lastrowid}
     except (ValidationError, PermissionError) as exc:
+        return {"ok": False, "error": str(exc)}
+    except (ValueError, sqlite3.IntegrityError) as exc:
         return {"ok": False, "error": str(exc)}
 
 def request_change(user: dict, action: str, appointment_id: int, new_slot_id: int | None = None) -> dict:
@@ -85,9 +130,19 @@ def request_change(user: dict, action: str, appointment_id: int, new_slot_id: in
         return {"ok":False,"error":str(exc)}
     with connect() as db:
         row = db.execute("SELECT a.id,a.patient_id,s.doctor_id,p.user_id AS patient_user_id,d.user_id AS doctor_user_id FROM appointments a JOIN slots s ON s.id=a.slot_id JOIN patients p ON p.id=a.patient_id JOIN doctors d ON d.id=s.doctor_id WHERE a.id=? AND a.status='active'", (appointment_id,)).fetchone()
+        target = None
+        if action == "reschedule":
+            target = db.execute("SELECT id,start_at,is_booked FROM slots WHERE id=?", (new_slot_id,)).fetchone()
     permitted = row and (user["role"] == "secretaire" or (user["role"] == "patient" and row["patient_user_id"] == user["id"]) or (user["role"] == "medecin" and action == "view" and row["doctor_user_id"] == user["id"]))
     if not permitted: return {"ok": False, "error": "Rendez-vous introuvable ou accès refusé"}
     if user["role"] == "medecin": return {"ok": False, "error": "Le médecin ne peut pas modifier les rendez-vous"}
+    if action == "reschedule":
+        if target is None:
+            return {"ok": False, "error": "Nouveau créneau introuvable"}
+        if target["is_booked"]:
+            return {"ok": False, "error": "Nouveau créneau indisponible"}
+        if target["start_at"] <= datetime.now().isoformat(timespec="seconds") or not _valid_slot_time(target["start_at"]):
+            return {"ok": False, "error": "Nouveau créneau passé ou hors des horaires d'ouverture"}
     return {"ok": True, "pending": {"action": action, "appointment_id": appointment_id, "new_slot_id": new_slot_id}}
 
 def execute_change(user: dict, pending: dict) -> dict:
@@ -103,10 +158,9 @@ def execute_change(user: dict, pending: dict) -> dict:
             db.execute("UPDATE slots SET is_booked=0 WHERE id=?", (old["slot_id"],))
         else:
             new_id = int(pending["new_slot_id"])
-            slot = db.execute("SELECT id FROM slots WHERE id=? AND is_booked=0", (new_id,)).fetchone()
-            if not slot: return {"ok": False, "error": "Nouveau créneau indisponible"}
+            updated = db.execute("UPDATE slots SET is_booked=1 WHERE id=? AND is_booked=0", (new_id,))
+            if updated.rowcount != 1: return {"ok": False, "error": "Nouveau créneau indisponible"}
             db.execute("UPDATE appointments SET status='cancelled' WHERE id=?", (aid,))
             db.execute("UPDATE slots SET is_booked=0 WHERE id=?", (old["slot_id"],))
             db.execute("INSERT INTO appointments(slot_id,patient_id,status,reason,created_at) SELECT ?,patient_id,'active',reason,? FROM appointments WHERE id=?", (new_id,datetime.now().isoformat(timespec="seconds"),aid))
-            db.execute("UPDATE slots SET is_booked=1 WHERE id=?", (new_id,))
     return {"ok": True, "message": "Action confirmée"}
