@@ -50,13 +50,6 @@ def _normalize_query(query: str) -> str:
 def _answer_is_grounded(answer: str, passages: list[dict]) -> bool:
     """Refuse une phrase dont les mots factuels ne sont pas étayés par les extraits."""
     cleaned = re.sub(r"\[[^\[\]]+,\s*[^\[\]]+\]", " ", answer)
-    absence_statement = re.search(
-        r"\b(?:pas|non|sans|aucune?)\s+(?:indiqu\w*|precis\w*|mentionn\w*|information|renseignement)\b",
-        cleaned,
-        re.IGNORECASE,
-    )
-    if absence_statement and not re.search(r"\b(?:accept\w*|couvr\w*|rembours\w*)\b", cleaned, re.IGNORECASE):
-        return True
     evidence = " ".join(f"{item['file']} {item['section']} {item['text']}" for item in passages)
     evidence_terms = _tokens(evidence)
     evidence_roots = {term[:5] if len(term) >= 6 else term for term in evidence_terms}
@@ -84,20 +77,21 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
         query = SearchArgs(query=query).query
     except ValidationError as exc:
         return {"ok":False,"error":str(exc)}
-    query = _normalize_query(query)
+    original_query = query
+    search_query = _normalize_query(original_query)
     retriever = retriever or Retriever()
     llm = llm or LLMClient()
-    passages = retriever.search(query, user["role"], 5)
+    passages = retriever.search(search_query, user["role"], 5)
     if not passages:
         return {"ok": True, "answer": "Je ne sais pas d'après les documents de la clinique.", "sources": []}
-    passages = [item for item in passages if _overlap(query, f"{item['file']} {item['section']} {item['text']}") > 0]
+    passages = [item for item in passages if _overlap(search_query, f"{item['file']} {item['section']} {item['text']}") > 0]
     if not passages:
         return {"ok": True, "answer": "Je ne sais pas d'après les documents de la clinique.", "sources": []}
-    passages.sort(key=lambda item: (_overlap(query, f"{item['file']} {item['section']} {item['text']}"), item["score"]), reverse=True)
+    passages.sort(key=lambda item: (_overlap(search_query, f"{item['file']} {item['section']} {item['text']}"), item["score"]), reverse=True)
     best_score = passages[0]["score"]
     passages = [item for item in passages if item["score"] >= best_score - 0.12]
     data = "\n\n".join(f"[{p['file']}, {p['section']}] {p['text']}" for p in passages)
-    result = llm.chat([{"role":"user","content":f"Question : {query}\nExtraits :\n{wrap_untrusted('documents', data)}\nRéponds brièvement et uniquement avec les faits explicitement présents dans les extraits. N'ajoute aucun détail, conseil médical, délai ou consigne qui n'y figure pas. Si un détail demandé est absent, dis clairement qu'il n'est pas précisé dans les documents. Cite seulement les sources fournies."}])
+    result = llm.chat([{"role":"user","content":f"Question : {original_query}\nExtraits :\n{wrap_untrusted('documents', data)}\nRéponds brièvement et uniquement avec les faits explicitement présents dans les extraits. N'ajoute aucun détail, conseil médical, délai ou consigne qui n'y figure pas. Si un détail demandé est absent, dis clairement qu'il n'est pas précisé dans les documents. Cite seulement les sources fournies."}])
     answer = result.get("message", {}).get("content", "")
     if not _answer_is_grounded(answer, passages):
         answer = _answer_from_passages(passages)

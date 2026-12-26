@@ -15,8 +15,10 @@ class FixedRetriever:
 class FixedLLM:
     def __init__(self, answer):
         self.answer = answer
+        self.messages = []
 
     def chat(self, messages):
+        self.messages.append(messages)
         return {"message": {"content": self.answer}}
 
 
@@ -84,13 +86,22 @@ def test_unsupported_insurance_claim_is_replaced_with_the_document_excerpt() -> 
         "text": "Apportez votre carte d'assurance si vous en avez une.",
         "file": "faq_documents.md", "section": "Première visite", "score": 0.9, "access": "public",
     }
-    result = search_documents(
-        {"role": "patient"},
-        "L'assurance est-elle acceptée ?",
-        retriever=FixedRetriever(passage),
-        llm=FixedLLM("L'assurance est acceptée et remboursée à 80 %."),
-    )
-    assert "acceptée" not in result["answer"]
-    assert "remboursée" not in result["answer"]
-    assert "carte d'assurance" in result["answer"]
-    assert "[faq_documents.md, Première visite]" in result["answer"]
+    for unsupported in (
+        "L'assurance est acceptée et remboursée à 80 %.",
+        "Assurance carte couverture prise en charge n'est pas mentionnée.",
+    ):
+        model = FixedLLM(unsupported)
+        result = search_documents(
+            {"role": "patient"},
+            "L'assurance est-elle acceptée ?",
+            retriever=FixedRetriever(passage),
+            llm=model,
+        )
+        prompt_question = model.messages[0][0]["content"].split("Extraits :", 1)[0]
+        assert "Question : L'assurance est-elle acceptée ?" in prompt_question
+        assert "prise en charge" not in prompt_question
+        assert "acceptée" not in result["answer"]
+        assert "remboursée" not in result["answer"]
+        assert "prise en charge" not in result["answer"]
+        assert "carte d'assurance" in result["answer"]
+        assert "[faq_documents.md, Première visite]" in result["answer"]
