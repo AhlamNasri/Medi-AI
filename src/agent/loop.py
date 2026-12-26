@@ -170,6 +170,56 @@ def _has_unrouted_action_intent(text: str) -> bool:
     explicit_action = re.search(r"\b(?:reserv\w*|annul\w*|deplac\w*|report\w*|prend\w*)\b", normalized)
     return bool((request and care_target and future_time) or (explicit_action and care_target))
 
+def _is_explicit_slot_booking(text: str) -> bool:
+    """Repère une demande de réservation qui nomme un créneau."""
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    if re.match(r"\s*(?:comment|pourquoi|que faire pour)\b", normalized):
+        return False
+    booking_verb = re.search(r"\b(?:reserv\w*|prend\w*|book\w*)\b", normalized)
+    slot_number = re.search(r"\b(?:creneau|slot)\s*(?:(?:numero|id|n)\s*)?(\d+)\b", normalized)
+    return bool(booking_verb and slot_number)
+
+def _explicit_booking_reason(text: str, history: list[dict] | None = None) -> str | None:
+    """Retourne un motif fourni par l'utilisateur, jamais par le modèle."""
+    reason_pattern = re.compile(
+        r"\b(?:pour|motif(?:\s+de)?|raison(?:\s+de)?)\s*:?\s*"
+        r"(?:(?:un|une|le|la|les|des|du|de\s+la)\s+|d['’])?"
+        r"(?P<reason>[^.!?;\n]+)",
+        re.IGNORECASE,
+    )
+    candidates = [text]
+    user_messages = [item.get("content", "") for item in (history or []) if item.get("role") == "user"]
+    candidates.extend(reversed(user_messages))
+    for candidate in candidates:
+        match = reason_pattern.search(candidate)
+        if not match:
+            continue
+        reason = match.group("reason").strip(" ,:;-")
+        normalized = unicodedata.normalize("NFKD", reason.casefold())
+        normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+        normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+        if not normalized or re.fullmatch(
+            r"(?:rendez vous|rdv|cardiologie|cardiologue|generaliste|medecin|"
+            r"demain|aujourd hui|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|"
+            r"20\d{2} \d{2} \d{2})",
+            normalized,
+        ):
+            continue
+        return reason
+    if history:
+        last_assistant = next(
+            (item.get("content", "") for item in reversed(history) if item.get("role") == "assistant"),
+            "",
+        )
+        if re.search(r"\bmotif\b", last_assistant, re.IGNORECASE) and text.strip():
+            return text.strip()
+    return None
+
+def _missing_booking_reason_answer() -> str:
+    """Demande le motif requis avant toute réservation."""
+    return "Quel motif souhaitez-vous indiquer pour ce rendez-vous ?"
+
 def _ecg_document_sections(names: tuple[str, ...]) -> dict[str, str] | None:
     """Lit les sections ECG demandées dans le document source."""
     path = Path(__file__).resolve().parents[2] / "data" / "documents" / "preparation_ecg.md"
@@ -308,6 +358,8 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
         try:
             message = result["message"]
             calls = message.get("tool_calls") or []
+            if _is_explicit_slot_booking(text) and _explicit_booking_reason(text, history) is None:
+                return _finish(_missing_booking_reason_answer(), stream_final)
             if not calls:
                 if stream_final and hasattr(llm, "stream"):
                     return {"ok": True, "stream": llm.stream(messages)}
@@ -322,6 +374,11 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
                         return _finish("Arguments d'outil invalides : JSON illisible.", stream_final)
                 if not isinstance(args, dict):
                     return _finish("Arguments d'outil invalides : un objet est attendu.", stream_final)
+                if name == "book_appointment":
+                    user_reason = _explicit_booking_reason(text, history)
+                    if user_reason is None:
+                        return _finish(_missing_booking_reason_answer(), stream_final)
+                    args["reason"] = user_reason
                 if name == "list_availability":
                     args = _availability_filters_from_text(text)
                 tool_start=time.perf_counter()
