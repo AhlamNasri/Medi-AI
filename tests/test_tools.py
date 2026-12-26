@@ -186,7 +186,7 @@ def test_agent_continues_after_successful_tool_and_booking_waits_for_confirmatio
             if self.calls == 2:
                 return {"message":{"content":"", "tool_calls":[{"function":{"name":"book_appointment","arguments":{"slot_id":slot_id,"reason":"consultation"}}}]}}
             raise AssertionError("une réservation doit s'arrêter sur la confirmation")
-    result = run_agent(patient, "Trouve un créneau et réserve-le demain.", ChainLLM())
+    result = run_agent(patient, "Trouve un créneau et réserve-le demain pour une consultation.", ChainLLM())
     assert result["ok"] and result["pending"]["action"] == "book"
     assert "Réserver le créneau" in result["pending"]["summary"]
     with connect() as db:

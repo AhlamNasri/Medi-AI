@@ -6,6 +6,15 @@ from src.agent.loop import run_agent
 from src.tools.appointments import execute_change
 from src.security.sessions import create_session, get_session, revoke_session
 
+def french_date(value):
+    """Formate une date ISO en français sans dépendre de la locale système."""
+    from datetime import datetime
+
+    parsed = datetime.fromisoformat(value)
+    weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+    months = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+    return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year}"
+
 seed()
 st.set_page_config(page_title="Medi AI | Clinique Al Amal", page_icon="🩺", layout="wide")
 st.markdown("""
@@ -49,7 +58,7 @@ else:
     role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
     examples = {
         "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?", "Montre mes rendez-vous"],
-        "secretaire": ["Montre les rendez-vous", "Quels créneaux sont disponibles ?", "Quels sont les horaires du samedi ?"],
+        "secretaire": ["Montre les rendez-vous", "Recherche le patient Amine Exemple", "Quels créneaux sont disponibles ?"],
         "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous"],
     }
     with st.sidebar:
@@ -71,20 +80,12 @@ else:
             ["Tableau de bord", "Planning", "Patients", "Rappels", "Assistant"]
         )
         with dashboard_tab:
-            from datetime import datetime
             from src.tools.secretary import get_secretary_dashboard
 
             dashboard = get_secretary_dashboard(user)
             if not dashboard.get("ok"):
                 st.error(dashboard.get("error", "Impossible de charger le tableau de bord."))
             else:
-                weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
-                months = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
-
-                def french_date(value):
-                    parsed = datetime.fromisoformat(value)
-                    return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year}"
-
                 st.subheader(f"Vue d'ensemble — {french_date(dashboard['date'])}")
                 metrics = st.columns(4)
                 metrics[0].metric("Rendez-vous aujourd'hui", len(dashboard["appointments_today"]))
@@ -131,9 +132,114 @@ else:
                 else:
                     st.info("Aucun rendez-vous prévu cette semaine.")
         with planning_tab:
-            st.info("Le planning détaillé sera disponible dans la prochaine étape.")
+            from datetime import date, timedelta
+            from src.tools.secretary import get_secretary_planning
+
+            st.subheader("Planning des créneaux")
+            st.caption("Sélectionnez une période et des filtres. Les lignes libres et réservées sont identifiées séparément.")
+            doctor_options = dashboard.get("occupancy_by_doctor", []) if dashboard.get("ok") else []
+            doctor_labels = ["Tous les médecins"] + [
+                f"{item['doctor_id']} — {item['doctor_name']}" for item in doctor_options
+            ]
+            specialties = sorted({item["specialty"] for item in doctor_options})
+            with st.form("secretary_planning_filters"):
+                date_left, date_right = st.columns(2)
+                with date_left:
+                    planning_start = st.date_input("Du", value=date.today(), format="DD/MM/YYYY")
+                with date_right:
+                    planning_end = st.date_input("Au", value=date.today() + timedelta(days=6), format="DD/MM/YYYY")
+                filter_left, filter_middle, filter_right = st.columns(3)
+                with filter_left:
+                    doctor_label = st.selectbox("Médecin", doctor_labels)
+                with filter_middle:
+                    specialty_label = st.selectbox("Spécialité", ["Toutes"] + specialties)
+                with filter_right:
+                    status_label = st.selectbox("Statut", ["Tous", "Libres", "Réservés"])
+                planning_clicked = st.form_submit_button("Afficher le planning", use_container_width=True)
+            if planning_clicked:
+                selected_doctor_id = int(doctor_label.split(" — ", 1)[0]) if doctor_label != "Tous les médecins" else None
+                status_value = {"Tous": "all", "Libres": "free", "Réservés": "booked"}[status_label]
+                st.session_state.secretary_planning_data = get_secretary_planning(
+                    user,
+                    date_from=planning_start.isoformat(),
+                    date_to=planning_end.isoformat(),
+                    doctor_id=selected_doctor_id,
+                    specialty=None if specialty_label == "Toutes" else specialty_label,
+                    status=status_value,
+                )
+
+            planning_result = st.session_state.get("secretary_planning_data")
+            if planning_result:
+                if not planning_result.get("ok"):
+                    st.error(planning_result.get("error", "Impossible de charger le planning."))
+                elif not planning_result.get("items"):
+                    st.info("Aucun créneau ne correspond à ces filtres.")
+                else:
+                    planning_items = planning_result["items"]
+                    rows = [
+                        {
+                            "Statut": "🟢 Libre" if item["status"] == "free" else "🔵 Réservé",
+                            "Date et heure": f"{french_date(item['start_at'][:10])} {item['start_at'][11:16]}",
+                            "Médecin": item["doctor_name"],
+                            "Spécialité": item["specialty"],
+                            "Patient": item.get("patient_name") or "—",
+                            "ID RDV": item.get("appointment_id") or "—",
+                            "ID créneau": item["slot_id"],
+                        }
+                        for item in planning_items
+                    ]
+                    selected_table = st.dataframe(
+                        rows,
+                        hide_index=True,
+                        use_container_width=True,
+                        key="secretary_planning_table",
+                        on_select="rerun",
+                        selection_mode="single-row",
+                    )
+                    selected_rows = selected_table.selection.rows
+                    if selected_rows:
+                        selected_item = planning_items[selected_rows[0]]
+                        st.session_state.secretary_selected_slot_id = selected_item["slot_id"]
+                        st.info(f"Créneau sélectionné : n° {selected_item['slot_id']} — {french_date(selected_item['start_at'][:10])} à {selected_item['start_at'][11:16]}.")
         with patients_tab:
-            st.info("La recherche des patients sera disponible dans la prochaine étape.")
+            from src.tools.secretary import search_patients
+
+            st.subheader("Rechercher un patient")
+            st.caption("Cherchez par nom ou par téléphone. Les dossiers médicaux ne sont pas affichés ici.")
+            with st.form("secretary_patient_search", clear_on_submit=False):
+                patient_query = st.text_input("Nom ou téléphone", placeholder="Ex. Amine ou 0600 000 000")
+                search_clicked = st.form_submit_button("Rechercher", use_container_width=True)
+            if search_clicked:
+                st.session_state.secretary_patient_results = search_patients(user, patient_query)
+
+            search_result = st.session_state.get("secretary_patient_results")
+            if search_result:
+                if not search_result.get("ok"):
+                    st.error(search_result.get("error", "Recherche impossible."))
+                elif not search_result.get("items"):
+                    st.info("Aucun patient correspondant trouvé.")
+                else:
+                    matches = search_result["items"]
+                    if len(matches) > 1:
+                        st.warning("Plusieurs patients correspondent. Choisissez le bon patient avant toute action.")
+                    for patient in matches:
+                        with st.expander(f"{patient['full_name']} — patient n° {patient['patient_id']}"):
+                            st.write(f"Téléphone : {patient['phone']}")
+                            appointments = patient.get("appointments", [])
+                            if appointments:
+                                rows = [
+                                    {
+                                        "Date et heure": f"{french_date(item['start_at'][:10])} {item['start_at'][11:16]}",
+                                        "Médecin": item["doctor_name"],
+                                        "Spécialité": item["specialty"],
+                                        "Statut": "Confirmé" if item["status"] == "active" else "Annulé",
+                                        "ID RDV": item["appointment_id"],
+                                    }
+                                    for item in appointments
+                                ]
+                                st.dataframe(rows, hide_index=True, use_container_width=True)
+                            else:
+                                st.info("Aucun rendez-vous pour ce patient.")
         with reminders_tab:
             st.info("Les rappels et l'export seront disponibles dans une prochaine étape.")
         report_col = None

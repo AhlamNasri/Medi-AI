@@ -7,6 +7,8 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from pydantic import ValidationError
+
 from src.agent.registry import FUNCTIONS, tools_for
 from src.llm.client import LLMClient
 from src.obs.tracing import log_event, log_tool, request_trace
@@ -133,6 +135,50 @@ def _format_date(value: str) -> str:
         return str(value)
     months = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre")
     return f"{parsed.day} {months[parsed.month - 1]} {parsed.year}"
+
+
+def _format_datetime(value: str) -> str:
+    """Formate un rendez-vous ISO en français."""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return str(value)
+    return f"{_format_date(parsed.date().isoformat())} à {parsed:%H h %M}"
+
+
+def _format_patient_search(items: list[dict], role: str) -> str:
+    """Présente les patients sans exposer les champs hors du rôle connecté."""
+    if not items:
+        return "Aucun patient correspondant trouvé."
+    if role == "medecin":
+        if len(items) > 1:
+            lines = [f"- {item['full_name']} (patient n° {item['id']})" for item in items]
+            return "Plusieurs patients correspondent. Lequel souhaitez-vous sélectionner ?\n" + "\n".join(lines)
+        patient = items[0]
+        return f"Patient trouvé : {patient['full_name']} (patient n° {patient['id']})."
+    if len(items) > 1:
+        lines = [
+            f"- {item['full_name']} — téléphone {item['phone']} (patient n° {item['patient_id']})"
+            for item in items
+        ]
+        return "Plusieurs patients correspondent. Lequel souhaitez-vous sélectionner ?\n" + "\n".join(lines)
+    patient = items[0]
+    lines = [
+        f"Patient : {patient['full_name']} — téléphone {patient['phone']} "
+        f"(patient n° {patient['patient_id']})."
+    ]
+    appointments = patient.get("appointments", [])
+    if not appointments:
+        lines.append("Aucun rendez-vous trouvé pour ce patient.")
+    else:
+        lines.append("Rendez-vous :")
+        for item in appointments:
+            status = "confirmé" if item["status"] == "active" else "annulé" if item["status"] == "cancelled" else item["status"]
+            lines.append(
+                f"- {_format_datetime(item['start_at'])} — {item['doctor_name']} "
+                f"({item['specialty']}, {status}, RDV n° {item['appointment_id']})"
+            )
+    return "\n".join(lines)
 
 
 def _format_availability(items: list[dict], filters: dict, daypart: str | None = None) -> str:
@@ -272,6 +318,14 @@ def _call_tool(
 
     if name == "book_appointment":
         reason = _explicit_booking_reason(current_text)
+        from src.tools.appointments import BookArgs
+
+        candidate = dict(arguments)
+        candidate["reason"] = reason or candidate.get("reason") or "motif à préciser"
+        try:
+            BookArgs.model_validate(candidate)
+        except ValidationError as exc:
+            return {"ok": False, "error": f"Arguments invalides pour cet outil : {exc}"}
         if reason is None:
             return {"ok": False, "error": "Quel motif souhaitez-vous indiquer pour ce rendez-vous ?"}
         arguments["reason"] = reason
@@ -453,6 +507,13 @@ def _run_agent(
             log_tool(name or "unknown", int(user.get("id", 0)), bool(payload.get("ok")), elapsed_ms)
             if name == "book_appointment" and not payload.get("ok") and "motif" in payload.get("error", "").casefold():
                 return {"ok": True, "answer": payload["error"]}
+            if name == "search_patients":
+                if payload.get("ok"):
+                    return {
+                        "ok": True,
+                        "answer": _format_patient_search(payload.get("items", []), user.get("role", "")),
+                    }
+                return {"ok": False, "error": payload.get("error", "La recherche de patient a échoué.")}
             if payload.get("pending"):
                 return {"ok": True, "pending": payload["pending"]}
             messages.append(
