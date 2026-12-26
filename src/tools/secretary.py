@@ -1,0 +1,82 @@
+"""Outils réservés au secrétariat médical."""
+from datetime import datetime, timedelta
+
+from src.db.database import connect
+from src.security.audit import record
+
+
+def get_secretary_dashboard(user: dict, reference: datetime | None = None) -> dict:
+    """Retourne les indicateurs et rendez-vous du jour et de la semaine."""
+    if user.get("role") != "secretaire":
+        record(user, "secretary_dashboard", "dashboard", False)
+        return {"ok": False, "error": "Accès réservé au secrétariat"}
+
+    moment = reference or datetime.now()
+    today = moment.date()
+    day_start = datetime.combine(today, datetime.min.time()).isoformat(timespec="seconds")
+    day_end = datetime.combine(today + timedelta(days=1), datetime.min.time()).isoformat(timespec="seconds")
+    week_start_date = today
+    week_end_date = week_start_date + timedelta(days=7)
+    week_start = datetime.combine(week_start_date, datetime.min.time()).isoformat(timespec="seconds")
+    week_end = datetime.combine(week_end_date, datetime.min.time()).isoformat(timespec="seconds")
+
+    appointment_query = """
+        SELECT a.id AS appointment_id, a.patient_id, p.full_name AS patient_name,
+               s.start_at, d.id AS doctor_id, d.full_name AS doctor_name,
+               d.specialty, a.status
+        FROM appointments a
+        JOIN patients p ON p.id = a.patient_id
+        JOIN slots s ON s.id = a.slot_id
+        JOIN doctors d ON d.id = s.doctor_id
+        WHERE a.status = 'active' AND s.start_at >= ? AND s.start_at < ?
+        ORDER BY s.start_at
+    """
+    with connect() as db:
+        today_rows = db.execute(appointment_query, (day_start, day_end)).fetchall()
+        week_rows = db.execute(appointment_query, (week_start, week_end)).fetchall()
+        free_today = db.execute(
+            "SELECT COUNT(*) FROM slots WHERE is_booked=0 AND start_at>=? AND start_at<?",
+            (day_start, day_end),
+        ).fetchone()[0]
+        free_week = db.execute(
+            "SELECT COUNT(*) FROM slots WHERE is_booked=0 AND start_at>=? AND start_at<?",
+            (week_start, week_end),
+        ).fetchone()[0]
+        doctor_rows = db.execute(
+            """
+            SELECT d.id AS doctor_id, d.full_name AS doctor_name, d.specialty,
+                   COUNT(s.id) AS total_slots,
+                   COALESCE(SUM(s.is_booked), 0) AS booked_slots
+            FROM doctors d
+            LEFT JOIN slots s ON s.doctor_id=d.id AND s.start_at>=? AND s.start_at<?
+            GROUP BY d.id, d.full_name, d.specialty
+            ORDER BY d.full_name
+            """,
+            (week_start, week_end),
+        ).fetchall()
+
+    occupancy = []
+    for doctor in doctor_rows:
+        total = int(doctor["total_slots"])
+        booked = int(doctor["booked_slots"])
+        occupancy.append({
+            "doctor_id": int(doctor["doctor_id"]),
+            "doctor_name": doctor["doctor_name"],
+            "specialty": doctor["specialty"],
+            "total_slots": total,
+            "booked_slots": booked,
+            "occupancy_percent": round(booked * 100 / total, 1) if total else 0.0,
+        })
+
+    record(user, "secretary_dashboard", "dashboard", True)
+    return {
+        "ok": True,
+        "date": today.isoformat(),
+        "week_start": week_start_date.isoformat(),
+        "week_end": (week_end_date - timedelta(days=1)).isoformat(),
+        "appointments_today": [dict(row) for row in today_rows],
+        "appointments_week": [dict(row) for row in week_rows],
+        "free_slots_today": int(free_today),
+        "free_slots_week": int(free_week),
+        "occupancy_by_doctor": occupancy,
+    }

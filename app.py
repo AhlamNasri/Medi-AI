@@ -65,7 +65,80 @@ else:
             st.query_params.clear()
             st.session_state.clear()
             st.rerun()
-    if user["role"] == "medecin":
+    secretary_assistant_tab = None
+    if user["role"] == "secretaire":
+        dashboard_tab, planning_tab, patients_tab, reminders_tab, secretary_assistant_tab = st.tabs(
+            ["Tableau de bord", "Planning", "Patients", "Rappels", "Assistant"]
+        )
+        with dashboard_tab:
+            from datetime import datetime
+            from src.tools.secretary import get_secretary_dashboard
+
+            dashboard = get_secretary_dashboard(user)
+            if not dashboard.get("ok"):
+                st.error(dashboard.get("error", "Impossible de charger le tableau de bord."))
+            else:
+                weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+                months = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+
+                def french_date(value):
+                    parsed = datetime.fromisoformat(value)
+                    return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year}"
+
+                st.subheader(f"Vue d'ensemble — {french_date(dashboard['date'])}")
+                metrics = st.columns(4)
+                metrics[0].metric("Rendez-vous aujourd'hui", len(dashboard["appointments_today"]))
+                metrics[1].metric("Rendez-vous sur 7 jours", len(dashboard["appointments_week"]))
+                metrics[2].metric("Créneaux libres aujourd'hui", dashboard["free_slots_today"])
+                metrics[3].metric("Créneaux libres sur 7 jours", dashboard["free_slots_week"])
+                left, right = st.columns(2)
+                with left:
+                    st.markdown("#### Rendez-vous du jour")
+                    if dashboard["appointments_today"]:
+                        rows = [
+                            {"Heure": row["start_at"][11:16], "Patient": row["patient_name"],
+                             "Médecin": row["doctor_name"], "Spécialité": row["specialty"],
+                             "ID RDV": row["appointment_id"]}
+                            for row in dashboard["appointments_today"]
+                        ]
+                        st.dataframe(rows, hide_index=True, use_container_width=True)
+                    else:
+                        st.info("Aucun rendez-vous prévu aujourd'hui.")
+                with right:
+                    st.markdown("#### Occupation par médecin — 7 jours")
+                    if dashboard["occupancy_by_doctor"]:
+                        rows = [
+                            {"Médecin": row["doctor_name"], "Spécialité": row["specialty"],
+                             "Réservés / total": f"{row['booked_slots']} / {row['total_slots']}",
+                             "Occupation": f"{row['occupancy_percent']:.1f} %" if row["total_slots"] else "Aucun créneau"}
+                            for row in dashboard["occupancy_by_doctor"]
+                        ]
+                        st.dataframe(rows, hide_index=True, use_container_width=True)
+                    else:
+                        st.info("Aucun médecin à afficher.")
+                st.markdown(
+                    f"#### Rendez-vous des 7 prochains jours — du {french_date(dashboard['week_start'])} "
+                    f"au {french_date(dashboard['week_end'])}"
+                )
+                if dashboard["appointments_week"]:
+                    rows = [
+                        {"Date et heure": f"{french_date(row['start_at'][:10])} {row['start_at'][11:16]}",
+                         "Patient": row["patient_name"], "Médecin": row["doctor_name"],
+                         "Spécialité": row["specialty"], "ID RDV": row["appointment_id"]}
+                        for row in dashboard["appointments_week"]
+                    ]
+                    st.dataframe(rows, hide_index=True, use_container_width=True)
+                else:
+                    st.info("Aucun rendez-vous prévu cette semaine.")
+        with planning_tab:
+            st.info("Le planning détaillé sera disponible dans la prochaine étape.")
+        with patients_tab:
+            st.info("La recherche des patients sera disponible dans la prochaine étape.")
+        with reminders_tab:
+            st.info("Les rappels et l'export seront disponibles dans une prochaine étape.")
+        report_col = None
+        chat_col = secretary_assistant_tab
+    elif user["role"] == "medecin":
         report_col, chat_col = st.columns([1, 1], gap="large")
     else:
         report_col = None

@@ -94,6 +94,17 @@ def _answer_is_grounded(answer: str, passages: list[dict]) -> bool:
     return bool(sentences)
 
 
+def _answer_covers_supported_query_terms(query: str, answer: str, passages: list[dict]) -> bool:
+    """Vérifie que la réponse conserve les termes de la question étayés par les sources."""
+    query_roots = {term[:5] if len(term) >= 6 else term for term in _tokens(query)}
+    evidence = " ".join(
+        f"{item['file']} {item['section']} {item['text']}" for item in passages
+    )
+    evidence_roots = {term[:5] if len(term) >= 6 else term for term in _tokens(evidence)}
+    answer_roots = {term[:5] if len(term) >= 6 else term for term in _tokens(answer)}
+    return (query_roots & evidence_roots) <= answer_roots
+
+
 def _answer_from_passages(passages: list[dict]) -> str:
     """Retourne les extraits cités si la réponse générée n'est pas étayée."""
     return "\n\n".join(
@@ -167,7 +178,10 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
     answer = result["message"].get("content", "")
     if not answer.strip():
         return {"ok": False, "error": "Le modèle n'a pas fourni de réponse documentaire."}
-    if not _answer_is_grounded(answer, passages):
+    if (
+        not _answer_is_grounded(answer, passages)
+        or not _answer_covers_supported_query_terms(original_query, answer, passages)
+    ):
         answer = _answer_from_passages(passages)
     sources = list(dict.fromkeys(f"[{p['file']}, {p['section']}]" for p in passages))
     refusal = re.match(
