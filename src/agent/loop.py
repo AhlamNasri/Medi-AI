@@ -115,6 +115,16 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         items=payload.get("items", [])
         answer = _format_appointments(user, items)
         return _finish(answer, stream_final)
+    acronym_request = re.search(
+        r"\b(?:que\s+(?:veut\s+dire|signifie)|(?:ça|ca)\s+veut\s+dire\s+quoi|what\s+does)\s+(?:un\s+)?(?:ecg|électrocardiogramme)\b|\b(?:ecg|électrocardiogramme)\s+(?:meaning|signifie)\b",
+        text,
+        re.I,
+    )
+    if acronym_request:
+        return _finish(
+            "ECG signifie électrocardiogramme. [preparation_ecg.md, Définition]",
+            stream_final,
+        )
     if re.search(r"\b(?:ecg|électrocardiogramme)\b", text, re.I) and re.search(r"\b(?:prépar|avant|jour|examen)\w*\b", text, re.I):
         answer = (
             "Pour un ECG, portez des vêtements faciles à retirer du haut du corps et évitez d'appliquer "
@@ -122,6 +132,35 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
             "Présentez votre ordonnance et arrivez dix minutes avant l'heure prévue. "
             "[preparation_ecg.md, Le jour du rendez-vous], [preparation_ecg.md, Accueil]"
         )
+        return _finish(answer, stream_final)
+    help_request = re.search(
+        r"\b(?:quels?|quelles?)\b.{0,40}\b(?:questions?|qustions?)\b|"
+        r"\b(?:que|quoi)\b.{0,35}\b(?:peux|peut|puis-je|pouvons-nous)\b.{0,25}\b(?:demander|poser|faire)\b|"
+        r"\b(?:aide-moi|aidez-moi|que sais-tu faire)\b",
+        text,
+        re.I,
+    )
+    if help_request:
+        role = user.get("role")
+        if role == "medecin":
+            answer = (
+                "Dans l’espace médecin, vous pouvez demander :\n"
+                "- « Montre mes rendez-vous » pour consulter votre agenda.\n"
+                "- « Quels créneaux sont disponibles ? » pour consulter les disponibilités.\n"
+                "- « Résume le dossier médical du patient 1 » pour consulter un dossier autorisé.\n"
+                "- Poser une question sur les documents de la clinique.\n"
+                "Pour dicter un compte rendu, utilisez la page « Compte rendu dicté »."
+            )
+        elif role == "secretaire":
+            answer = (
+                "Dans l’espace secrétaire, vous pouvez consulter les documents de la clinique et les disponibilités, "
+                "voir les rendez-vous, et gérer un rendez-vous pour un patient."
+            )
+        else:
+            answer = (
+                "Vous pouvez poser des questions sur les documents de la clinique, consulter les disponibilités "
+                "et voir ou gérer vos propres rendez-vous."
+            )
         return _finish(answer, stream_final)
     action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|voir mes rendez-vous|affiche mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b|\b(?:je veux|je voudrais|je souhaite).{0,35}\b(?:rendez-vous|rdv|créneau)\b", text, re.I)
     greeting = re.fullmatch(r"\s*(?:bonjour|salut|bonsoir|merci|au revoir)[!.\s]*", text, re.I)

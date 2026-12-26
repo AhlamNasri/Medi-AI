@@ -1,6 +1,7 @@
 """Tests des accès aux outils et du cloisonnement RAG."""
 from pathlib import Path
 import re
+from datetime import datetime, timedelta
 from src.db import database
 from src.db.seed import seed
 from src.db.database import connect
@@ -140,6 +141,51 @@ def test_seed_patient_one_history_is_realistic_and_idempotent(tmp_path, monkeypa
     assert "ECG" in notes
     assert "avis cardiologique est demandé" in notes
 
+def test_seed_moves_only_expired_demo_appointments_forward(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    with connect() as db:
+        slots = db.execute("SELECT slot_id FROM appointments WHERE status='active' ORDER BY id").fetchall()
+        yesterday = datetime.now() - timedelta(days=1)
+        for index, row in enumerate(slots):
+            old_time = (yesterday.replace(hour=8 + index, minute=0, second=0, microsecond=0)).isoformat(timespec="minutes")
+            db.execute("UPDATE slots SET start_at=? WHERE id=?", (old_time, row["slot_id"]))
+    seed()
+    with connect() as db:
+        starts = [row[0] for row in db.execute("SELECT s.start_at FROM appointments a JOIN slots s ON s.id=a.slot_id WHERE a.status='active'")]
+    assert len(starts) == 3
+    assert all(datetime.fromisoformat(start) > datetime.now() for start in starts)
+
+def test_retriever_falls_back_without_embedding_model(tmp_path, monkeypatch):
+    import json
+    import faiss
+    import numpy as np
+    import src.rag.retriever as retriever_module
+    from src.tools.documents import search_documents
+
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    index = faiss.IndexFlatIP(2)
+    index.add(np.zeros((2, 2), dtype="float32"))
+    faiss.write_index(index, str(index_dir / "documents.faiss"))
+    chunks = [
+        {"file": "preparation_ecg.md", "section": "Préparation ECG", "text": "Pour un ECG, portez des vêtements faciles à retirer.", "access": "public"},
+        {"file": "confidentialite.md", "section": "Accès staff", "text": "ECG interne", "access": "staff"},
+    ]
+    (index_dir / "chunks.json").write_text(json.dumps(chunks, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(retriever_module, "INDEX_DIR", index_dir)
+
+    def unavailable_model(*args, **kwargs):
+        raise ConnectionError("modèle absent et réseau inaccessible")
+
+    monkeypatch.setattr(retriever_module, "SentenceTransformer", unavailable_model)
+    retriever = retriever_module.Retriever()
+    patient = {"id": 1, "role": "patient"}
+    assert retriever.search("Comment se préparer à un ECG ?", "patient")[0]["file"] == "preparation_ecg.md"
+    assert retriever.search("ECG", "patient")[0]["access"] == "public"
+    result = search_documents(patient, "Quel est le coût du bitcoin ?", retriever=retriever)
+    assert result["ok"]
+    assert result["answer"] == "Je ne sais pas d'après les documents de la clinique."
+
 def test_ecg_preparation_uses_only_document_supported_facts():
     class NoCallLLM:
         def chat(self, *args, **kwargs):
@@ -151,6 +197,20 @@ def test_ecg_preparation_uses_only_document_supported_facts():
     assert "indolore" in result["answer"]
     assert "sous-vêtements" not in result["answer"]
     assert "[preparation_ecg.md, Le jour du rendez-vous]" in result["answer"]
+
+def test_ecg_definition_and_doctor_help_are_deterministic():
+    class NoCallLLM:
+        def chat(self, *args, **kwargs):
+            raise AssertionError("ces demandes ont une réponse locale")
+
+    doctor = {"id": 1, "role": "medecin"}
+    definition = run_agent(doctor, "ca veut dire quoi ECG", NoCallLLM())
+    help_answer = run_agent(doctor, "quels sont les qustions qu'on peut te poser ?", NoCallLLM())
+    assert definition["ok"] and "électrocardiogramme" in definition["answer"]
+    assert "[preparation_ecg.md, Définition]" in definition["answer"]
+    assert help_answer["ok"] and "agenda" in help_answer["answer"]
+    assert "dossier médical" in help_answer["answer"]
+    assert "Compte rendu dicté" in help_answer["answer"]
 
 def test_document_question_uses_rag_route(monkeypatch):
     import src.agent.loop as agent_loop

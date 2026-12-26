@@ -38,9 +38,9 @@ else:
     user = st.session_state.user
     role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
     examples = {
-        "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
+        "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?", "Montre mes rendez-vous"],
         "secretaire": ["Montre les rendez-vous", "Quels créneaux sont disponibles ?", "Quels sont les horaires du samedi ?"],
-        "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
+        "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous"],
     }
     with st.sidebar:
         st.subheader(f"Espace {role_labels.get(user['role'], 'clinique')}")
