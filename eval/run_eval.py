@@ -1,41 +1,107 @@
-"""Évalue le rappel documentaire et écrit les métriques calculées."""
+"""Évalue la recherche documentaire avec les questions annotées."""
 import json
 import time
 from pathlib import Path
+from typing import Any
+
 import mlflow
+
+from src.config import EMBEDDING_MODEL, RAG_SCORE_THRESHOLD
 from src.rag.retriever import Retriever
 
 ROOT = Path(__file__).resolve().parents[1]
 
-def run() -> dict:
-    """Calcule P@5, MRR, refus, mots-clés, citation et latence."""
-    cases = [json.loads(line) for line in (ROOT/"eval/questions.jsonl").read_text(encoding="utf-8").splitlines()]
-    retriever = Retriever()
-    p5=[]; mrr=[]; refus=[]; keywords=[]; citation=[]; latencies=[]
+
+def evaluate_cases(cases: list[dict[str, Any]], retriever: Any) -> dict[str, float | int]:
+    """Calcule les métriques RAG sans mélanger les refus et droits d'accès."""
+    precision: list[float] = []
+    reciprocal_rank: list[float] = []
+    source_hits: list[float] = []
+    refusals: list[float] = []
+    keywords: list[float] = []
+    citations: list[float] = []
+    latencies: list[float] = []
+    unauthorized_cases = 0
+
     for case in cases:
-        start=time.perf_counter()
-        results=retriever.search(case["question"],case["role"],5)
-        latencies.append((time.perf_counter()-start)*1000)
-        expected=set(case["documents_attendus"])
-        names=[item["file"] for item in results]
-        p5.append(len(expected.intersection(names))/5)
-        rank=next((i+1 for i,name in enumerate(names) if name in expected),None)
+        started = time.perf_counter()
+        results = retriever.search(case["question"], case["role"], 5)
+        latencies.append((time.perf_counter() - started) * 1000)
+        expected = set(case["documents_attendus"])
+        names = [item["file"] for item in results]
+
+        if case.get("non_autorise"):
+            unauthorized_cases += 1
+            continue
         if expected:
-            mrr.append(1/rank if rank else 0)
+            precision.append(len(expected.intersection(names)) / 5)
+            rank = next((index + 1 for index, name in enumerate(names) if name in expected), None)
+            source_hits.append(1.0 if rank else 0.0)
+            reciprocal_rank.append(1 / rank if rank else 0.0)
+            valid_citation = bool(
+                rank
+                and all(item.get("file") and item.get("section") for item in results)
+            )
+            citations.append(1.0 if valid_citation else 0.0)
+            joined = " ".join(item["text"].lower() for item in results)
+            expected_keywords = case["mots_cles"]
+            if expected_keywords:
+                keywords.append(
+                    sum(word.lower() in joined for word in expected_keywords)
+                    / len(expected_keywords)
+                )
         else:
-            refus.append(1.0 if not results else 0.0)
-        joined=" ".join(item["text"].lower() for item in results)
-        if case["mots_cles"]:
-            keywords.append(sum(word.lower() in joined for word in case["mots_cles"])/len(case["mots_cles"]))
-        citation.append(1.0 if (not expected and not results) or (expected and results and all(item.get("file") and item.get("section") for item in results)) else 0.0)
-    metrics={"p_at_5":sum(p5)/len(p5),"mrr":sum(mrr)/max(1,len(mrr)),"refusal_rate":sum(refus)/max(1,len(refus)),"keyword_rate":sum(keywords)/max(1,len(keywords)),"citation_rate":sum(citation)/len(citation),"latency_ms":sum(latencies)/len(latencies),"questions":len(cases),"out_of_context_questions":len(refus)}
+            refusals.append(1.0 if not results else 0.0)
+
+    def average(values: list[float]) -> float:
+        return sum(values) / len(values) if values else 0.0
+
+    return {
+        "p_at_5": average(precision),
+        "mrr": average(reciprocal_rank),
+        "source_hit_rate": average(source_hits),
+        "refusal_rate": average(refusals),
+        "keyword_rate": average(keywords),
+        "citation_rate": average(citations),
+        "latency_ms": average(latencies),
+        "questions": len(cases),
+        "in_scope_questions": len(source_hits),
+        "out_of_context_questions": len(refusals),
+        "unauthorized_cases": unauthorized_cases,
+    }
+
+
+def run() -> dict[str, float | int]:
+    """Calcule, trace et enregistre les métriques RAG."""
+    cases = [
+        json.loads(line)
+        for line in (ROOT / "eval" / "questions.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    metrics = evaluate_cases(cases, Retriever())
     mlflow.set_experiment("medi-ai-evaluation")
     with mlflow.start_run(run_name="retrieval-evaluation"):
-        mlflow.log_params({"model":"paraphrase-multilingual-MiniLM-L12-v2","top_k":5,"threshold":0.35})
-        mlflow.log_metrics(metrics)
-    output="# Résultats d'évaluation\n\nMétriques calculées par `python -m eval.run_eval` sur `questions.jsonl`.\n\n"
-    output += "\n".join(f"- {name}: {value:.4f}" if isinstance(value,float) else f"- {name}: {value}" for name,value in metrics.items()) + "\n"
-    (ROOT/"eval/results.md").write_text(output,encoding="utf-8")
+        mlflow.log_params(
+            {
+                "embedding_model": EMBEDDING_MODEL,
+                "top_k": 5,
+                "score_threshold": RAG_SCORE_THRESHOLD,
+            }
+        )
+        mlflow.log_metrics(
+            {key: float(value) for key, value in metrics.items() if isinstance(value, (float, int))}
+        )
+    output = (
+        "# Résultats d'évaluation\n\n"
+        "Métriques calculées par python -m eval.run_eval sur questions.jsonl.\n\n"
+    )
+    output += "\n".join(
+        f"- {name}: {value:.4f}" if isinstance(value, float) else f"- {name}: {value}"
+        for name, value in metrics.items()
+    ) + "\n"
+    (ROOT / "eval" / "results.md").write_text(output, encoding="utf-8")
     return metrics
 
-if __name__ == "__main__": print(json.dumps(run(),indent=2))
+
+if __name__ == "__main__":
+    print(json.dumps(run(), indent=2, ensure_ascii=False))

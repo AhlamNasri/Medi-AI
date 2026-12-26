@@ -46,6 +46,10 @@ py -3.11 -m eval.run_eval
 
 L'évaluation écrit les métriques calculées dans `eval/results.md` et les enregistre dans MLflow local (`mlruns/`).
 
+Pour lancer tous les tests et l'évaluation RAG en une commande, exécuter `py -3.11 -m eval.check_all`. La commande vérifie les fonctionnalités, les rôles, la sécurité et le parcours audio avec un faux modèle Whisper, puis mesure la qualité RAG et compare les résultats aux seuils. Elle n'a pas besoin d'Ollama. L'index documentaire doit avoir été créé une fois avec `py -3.11 -m src.rag.ingest`.
+
+Pour évaluer les réponses formulées par le modèle Ollama réel sur des cas patient, secrétaire et médecin, démarrer Ollama puis exécuter la commande py -3.11 -m eval.evaluate_answers. Le rapport sans réponses brutes est écrit dans eval/answer_results.md et les métriques sont enregistrées dans MLflow. La commande renvoie un code d'échec si une réponse manque un fait ou une source attendus, enfreint le ton du rôle ou répond à une question hors périmètre.
+
 ## Parcours de démonstration
 
 1. Connecter `patient1` et demander le tarif cardiologie : la réponse doit citer le document tarifaire.

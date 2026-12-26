@@ -1,12 +1,15 @@
 # Résultats d'évaluation
 
-Métriques calculées par `python -m eval.run_eval` sur `questions.jsonl`.
+Métriques calculées par python -m eval.run_eval sur questions.jsonl.
 
-- p_at_5: 0.1429
+- p_at_5: 0.2000
 - mrr: 0.7892
-- refusal_rate: 0.6250
+- source_hit_rate: 1.0000
+- refusal_rate: 1.0000
 - keyword_rate: 1.0000
-- citation_rate: 0.8929
-- latency_ms: 23.2209
+- citation_rate: 1.0000
+- latency_ms: 49.0606
 - questions: 28
-- out_of_context_questions: 8
+- in_scope_questions: 20
+- out_of_context_questions: 5
+- unauthorized_cases: 3

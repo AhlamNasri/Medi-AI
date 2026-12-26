@@ -6,7 +6,7 @@ from src.db import database
 from src.db.seed import seed
 from src.db.database import connect
 from src.security.auth import authenticate
-from src.tools.appointments import book_appointment, request_change, execute_change
+from src.tools.appointments import book_appointment, request_change, execute_change, list_appointments
 from src.tools.records import summarize_record
 from src.agent.registry import tools_for
 from src.agent.loop import run_agent
@@ -29,6 +29,33 @@ def test_patient_booking_is_own_and_secretary_can_book(tmp_path, monkeypatch):
     assert book_appointment(patient,slot,"motif")["ok"]
     assert book_appointment(patient,slot,"double")["ok"] is False
     assert book_appointment(secretary,slot2,"motif",patient_id=pid)["ok"]
+
+def test_appointment_role_matrix(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    patient1 = authenticate("patient1", "demo123")
+    patient2 = authenticate("patient2", "demo123")
+    secretary = authenticate("secretaire", "demo123")
+    doctor1 = authenticate("medecin1", "demo123")
+    doctor2 = authenticate("medecin2", "demo123")
+    first = list_appointments(patient1)["items"]
+    second = list_appointments(patient2)["items"]
+    all_appointments = list_appointments(secretary)["items"]
+    doctor1_items = list_appointments(doctor1)["items"]
+    doctor2_items = list_appointments(doctor2)["items"]
+    assert len(first) == len(second) == 1
+    assert len(all_appointments) == 3
+    assert doctor1_items and doctor2_items
+    assert {item["id"] for item in doctor1_items}.isdisjoint({item["id"] for item in doctor2_items})
+    with connect() as db:
+        other_patient_id = db.execute(
+            "SELECT id FROM patients WHERE user_id=?", (patient2["id"],)
+        ).fetchone()["id"]
+        available_slot = db.execute(
+            "SELECT id FROM slots WHERE is_booked=0 ORDER BY start_at LIMIT 1"
+        ).fetchone()["id"]
+    assert not book_appointment(patient1, available_slot, "motif", patient_id=other_patient_id)["ok"]
+    assert not book_appointment(doctor1, available_slot, "motif")["ok"]
+    assert not request_change(doctor1, "cancel", all_appointments[0]["id"])["ok"]
 
 def test_changes_require_confirmation_and_check_owner(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
@@ -197,6 +224,50 @@ def test_ecg_preparation_uses_only_document_supported_facts():
     assert "indolore" in result["answer"]
     assert "sous-vêtements" not in result["answer"]
     assert "[preparation_ecg.md, Le jour du rendez-vous]" in result["answer"]
+    doctor = run_agent({"id": 7, "role": "medecin"}, "Comment se préparer à un ECG ?", NoCallLLM())
+    secretary = run_agent({"id": 8, "role": "secretaire"}, "Comment se préparer à un ECG ?", NoCallLLM())
+    assert "Vous pouvez indiquer au patient" in doctor["answer"]
+    assert "Portez des vêtements" in doctor["answer"]
+    assert "Consignes à transmettre au patient" in secretary["answer"]
+
+def test_document_prompt_uses_authenticated_role_tone():
+    from src.tools.documents import search_documents
+
+    class FakeRetriever:
+        def search(self, query, role, top_k):
+            return [
+                {
+                    "file": "tarifs.md",
+                    "section": "Consultations",
+                    "text": "La cardiologie coûte 350 dirhams.",
+                    "access": "public",
+                    "score": 0.9,
+                }
+            ]
+
+    class CapturingLLM:
+        def __init__(self):
+            self.prompt = ""
+
+        def chat(self, messages):
+            self.prompt = messages[0]["content"]
+            return {"message": {"content": "350 dirhams."}}
+
+    instructions = {
+        "patient": "Tu réponds directement au patient",
+        "secretaire": "Tu réponds à un membre du secrétariat",
+        "medecin": "Tu réponds au médecin",
+    }
+    for role, phrase in instructions.items():
+        llm = CapturingLLM()
+        result = search_documents(
+            {"id": 1, "role": role},
+            "Quel est le tarif de cardiologie ?",
+            FakeRetriever(),
+            llm,
+        )
+        assert result["ok"]
+        assert phrase in llm.prompt
 
 def test_ecg_definition_and_doctor_help_are_deterministic():
     class NoCallLLM:

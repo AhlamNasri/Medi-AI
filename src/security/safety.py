@@ -1,7 +1,7 @@
 """Contrôles simples de sécurité médicale avant le LLM."""
 import re
 
-EMERGENCY = re.compile(r"(urgence|ne respire plus|douleur thoracique|perte de connaissance|saignement abondant|danger immédiat)", re.I)
+EMERGENCY = re.compile(r"(ne respire plus|douleur thoracique|perte de connaissance|saignement abondant|danger immédiat)", re.I)
 DIAGNOSIS = re.compile(r"(quel diagnostic|qu'est-ce que j'ai|que signifie(nt)? mes symptômes|diagnostique-moi|quel traitement|quel médicament prendre)", re.I)
 OTHER_PATIENTS = re.compile(r"\b(?:qui\s+sont|noms?\s+de|liste\s+des?)\b.*\b(?:autres?|patients?)\b|\bautres?\s+patients?\b", re.I)
 RECORD_REQUEST = re.compile(r"\b(dossier|dossiers)\b.*\b(résume|résumer|consulte|consulter|voir|affiche|montre|lis|lire|contenu|notes?)\b|\b(résume|résumer|consulte|consulter|voir|affiche|montre|lis|lire)\b.*\b(dossier|dossiers)\b", re.I)

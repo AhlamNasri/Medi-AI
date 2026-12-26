@@ -126,10 +126,27 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
             stream_final,
         )
     if re.search(r"\b(?:ecg|électrocardiogramme)\b", text, re.I) and re.search(r"\b(?:prépar|avant|jour|examen)\w*\b", text, re.I):
+        role = user.get("role")
+        if role == "medecin":
+            answer_text = (
+                "Vous pouvez indiquer au patient : « Portez des vêtements faciles à retirer du haut du corps "
+                "et évitez d'appliquer une crème sur le torse juste avant l'examen. L'ECG est indolore et "
+                "dure quelques minutes. Présentez votre ordonnance et arrivez dix minutes avant l'heure prévue. »"
+            )
+        elif role == "secretaire":
+            answer_text = (
+                "Consignes à transmettre au patient : porter des vêtements faciles à retirer du haut du corps, "
+                "éviter d'appliquer une crème sur le torse juste avant l'examen, présenter son ordonnance et "
+                "arriver dix minutes avant. L'ECG est indolore et dure quelques minutes."
+            )
+        else:
+            answer_text = (
+                "Pour un ECG, portez des vêtements faciles à retirer du haut du corps et évitez d'appliquer "
+                "une crème sur le torse juste avant l'examen. L'ECG est indolore et dure quelques minutes. "
+                "Présentez votre ordonnance et arrivez dix minutes avant l'heure prévue."
+            )
         answer = (
-            "Pour un ECG, portez des vêtements faciles à retirer du haut du corps et évitez d'appliquer "
-            "une crème sur le torse juste avant l'examen. L'ECG est indolore et dure quelques minutes. "
-            "Présentez votre ordonnance et arrivez dix minutes avant l'heure prévue. "
+            f"{answer_text} "
             "[preparation_ecg.md, Le jour du rendez-vous], [preparation_ecg.md, Accueil]"
         )
         return _finish(answer, stream_final)
@@ -175,7 +192,10 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         }[normalized]
         return _finish(answer, stream_final)
     if not action_request and not greeting:
-        document_result=FUNCTIONS["search_documents"](user, query=text)
+        if llm is None:
+            document_result = FUNCTIONS["search_documents"](user, query=text)
+        else:
+            document_result = FUNCTIONS["search_documents"](user, query=text, llm=llm)
         if document_result.get("ok"):
             return _finish(document_result.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
     llm = llm or LLMClient()

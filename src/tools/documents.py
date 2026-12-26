@@ -10,6 +10,21 @@ class SearchArgs(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
 
 STOP_WORDS = {"quel", "quelle", "quels", "quelles", "comment", "pourquoi", "est", "sont", "les", "des", "une", "un", "dans", "pour", "avec", "sur", "par", "que", "qui", "aux", "au", "du", "de", "la", "le", "et", "se", "en", "je", "vous", "il", "elle", "preparer", "preparation", "document", "documents", "clinique", "information", "informations", "examen", "examens"}
+ROLE_INSTRUCTIONS = {
+    "patient": (
+        "Tu réponds directement au patient, en français simple et avec « vous ». "
+        "Ne donne que ses propres informations autorisées."
+    ),
+    "secretaire": (
+        "Tu réponds à un membre du secrétariat, de façon opérationnelle. "
+        "Présente les consignes destinées aux patients comme des informations à leur transmettre."
+    ),
+    "medecin": (
+        "Tu réponds au médecin, de façon concise et professionnelle. "
+        "Pour une consigne destinée à un patient, précise que le médecin peut la lui transmettre. "
+        "Ne pose aucun diagnostic et ne conseille aucun traitement."
+    ),
+}
 
 def _tokens(text: str) -> set[str]:
     """Normalise les mots pour un recoupement lexical simple."""
@@ -41,7 +56,20 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
     best_score = passages[0]["score"]
     passages = [item for item in passages if item["score"] >= best_score - 0.12]
     data = "\n\n".join(f"[{p['file']}, {p['section']}] {p['text']}" for p in passages)
-    result = llm.chat([{"role":"user","content":f"Question : {query}\nExtraits :\n{wrap_untrusted('documents', data)}\nRéponds brièvement et uniquement avec les faits explicitement présents dans les extraits. N'ajoute aucun détail, conseil médical, délai ou consigne qui n'y figure pas. Si un détail demandé est absent, dis clairement qu'il n'est pas précisé dans les documents. Cite seulement les sources fournies."}])
+    role_instruction = ROLE_INSTRUCTIONS.get(
+        user.get("role"),
+        "Réponds prudemment et ne révèle aucune information réservée à un rôle.",
+    )
+    prompt = (
+        f"Rôle authentifié : {user.get('role', 'inconnu')}.\n"
+        f"Consigne de ton : {role_instruction}\n"
+        f"Question : {query}\nExtraits :\n{wrap_untrusted('documents', data)}\n"
+        "Réponds brièvement et uniquement avec les faits explicitement présents dans les extraits. "
+        "N'ajoute aucun détail, conseil médical, délai ou consigne qui n'y figure pas. "
+        "Si un détail demandé est absent, dis clairement qu'il n'est pas précisé dans les documents. "
+        "Cite seulement les sources fournies."
+    )
+    result = llm.chat([{"role": "user", "content": prompt}])
     answer = result.get("message", {}).get("content", "")
     sources = list(dict.fromkeys(f"[{p['file']}, {p['section']}]" for p in passages))
     citation_line = "Sources : " + ", ".join(sources)
