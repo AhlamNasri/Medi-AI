@@ -7,7 +7,8 @@ from src.llm.client import LLMClient
 CLINICAL_CONTEXT = re.compile(
     r"\b(?:patient(?:e)?s?|consult\w*|motif|examens?|résultats?|suivi|"
     r"symptômes?|douleurs?|tension|ordonnance|analyse|radiographie|"
-    r"échographie|ecg|électrocardiogramme|contrôle)\b",
+    r"échographie|ecg|électrocardiogramme|contrôle|maux de (?:tête|ventre|dos)|"
+    r"nausée\w*|fièvre|palpitation\w*|essoufflement|à revoir|revoir dans)\b",
     re.IGNORECASE,
 )
 
