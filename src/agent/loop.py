@@ -5,6 +5,7 @@ import re
 import time
 import unicodedata
 from datetime import datetime
+from pathlib import Path
 from src.agent.registry import FUNCTIONS, tools_for
 from src.llm.client import LLMClient
 from src.security.permissions import allowed_tools
@@ -98,6 +99,29 @@ def _has_unrouted_action_intent(text: str) -> bool:
     explicit_action = re.search(r"\b(?:reserv\w*|annul\w*|deplac\w*|report\w*|prend\w*)\b", normalized)
     return bool((request and care_target and future_time) or (explicit_action and care_target))
 
+def _ecg_document_sections(names: tuple[str, ...]) -> dict[str, str] | None:
+    """Lit les sections ECG demandées dans le document source."""
+    path = Path(__file__).resolve().parents[2] / "data" / "documents" / "preparation_ecg.md"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in lines:
+        heading = re.match(r"^##\s+(.+?)\s*$", line)
+        if heading:
+            current = heading.group(1)
+            if current in names:
+                sections[current] = []
+            continue
+        if current in names and current in sections:
+            sections[current].append(line)
+    result = {name: "\n".join(sections.get(name, [])).strip() for name in names}
+    if any(not value for value in result.values()):
+        return None
+    return result
+
 def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
     """Exécute une conversation courte et retourne éventuelles confirmations."""
     safety = safety_response(text, user.get("role"))
@@ -145,16 +169,18 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         re.I,
     )
     if acronym_request:
-        return _finish(
-            "ECG signifie électrocardiogramme. [preparation_ecg.md, Définition]",
-            stream_final,
-        )
+        sections = _ecg_document_sections(("Définition",))
+        if sections is None:
+            return _finish("Je ne sais pas d'après les documents de la clinique.", stream_final)
+        answer = f"{sections['Définition']} [preparation_ecg.md, Définition]"
+        return _finish(answer, stream_final)
     if re.search(r"\b(?:ecg|électrocardiogramme)\b", text, re.I) and re.search(r"\b(?:prépar|avant|jour|examen)\w*\b", text, re.I):
+        sections = _ecg_document_sections(("Le jour du rendez-vous", "Accueil"))
+        if sections is None:
+            return _finish("Je ne sais pas d'après les documents de la clinique.", stream_final)
         answer = (
-            "Pour un ECG, portez des vêtements faciles à retirer du haut du corps et évitez d'appliquer "
-            "une crème sur le torse juste avant l'examen. L'ECG est indolore et dure quelques minutes. "
-            "Présentez votre ordonnance et arrivez dix minutes avant l'heure prévue. "
-            "[preparation_ecg.md, Le jour du rendez-vous], [preparation_ecg.md, Accueil]"
+            f"{sections['Le jour du rendez-vous']} [preparation_ecg.md, Le jour du rendez-vous] "
+            f"{sections['Accueil']} [preparation_ecg.md, Accueil]"
         )
         return _finish(answer, stream_final)
     help_request = re.search(
