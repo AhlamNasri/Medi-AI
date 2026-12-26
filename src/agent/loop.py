@@ -4,7 +4,7 @@ import inspect
 import re
 import time
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from src.agent.registry import FUNCTIONS, tools_for
 from src.llm.client import LLMClient
@@ -69,6 +69,77 @@ def _format_record_summary(patient_id: int, items: list[dict]) -> str:
         content = re.sub(demo_prefix, "", item["content"]).strip()
         notes.append(f"- {_format_date(item['date'])} : {content}")
     return f"Synthèse du dossier fictif patient {patient_id} ({len(notes)} notes) :\n" + "\n".join(notes)
+
+def _availability_filters_from_text(text: str, today: date | None = None) -> dict:
+    """Construit les filtres de disponibilité uniquement depuis la demande."""
+    current_day = today or date.today()
+    plain = unicodedata.normalize("NFKD", text.casefold())
+    plain = "".join(char for char in plain if not unicodedata.combining(char))
+    plain = re.sub(r"[^a-z0-9]+", " ", plain).strip()
+    filters: dict = {}
+    if re.search(r"\b(?:cardiolog(?:ue|ues|ie|ies)|cardiology|cardiologist)\b", plain):
+        filters["specialty"] = "cardiologie"
+    elif re.search(r"\b(?:generaliste|generalistes|medecine generale|medecin generaliste)\b", plain):
+        filters["specialty"] = "médecine générale"
+
+    requested_date = None
+    iso_date = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
+    if iso_date:
+        try:
+            requested_date = date.fromisoformat(iso_date.group(1))
+        except ValueError:
+            requested_date = None
+    if requested_date is None:
+        if re.search(r"\bapres demain\b", plain):
+            requested_date = current_day + timedelta(days=2)
+        elif re.search(r"\bdemain\b", plain):
+            requested_date = current_day + timedelta(days=1)
+        elif re.search(r"\baujourd hui\b", plain):
+            requested_date = current_day
+        else:
+            weekdays = {
+                "lundi": 0, "mardi": 1, "mercredi": 2, "jeudi": 3,
+                "vendredi": 4, "samedi": 5, "dimanche": 6,
+            }
+            weekday_match = re.search(r"\b(lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\b", plain)
+            if weekday_match:
+                weekday = weekdays[weekday_match.group(1)]
+                days_ahead = (weekday - current_day.weekday()) % 7
+                if days_ahead == 0:
+                    days_ahead = 7
+                requested_date = current_day + timedelta(days=days_ahead)
+    if requested_date is not None:
+        filters["date_from"] = requested_date.isoformat()
+        filters["date_to"] = requested_date.isoformat()
+
+    doctor_match = re.search(r"\b(?:medecin|docteur)\s+(?:(?:numero|id|n)\s*)?(\d+)\b", plain)
+    if doctor_match:
+        filters["doctor_id"] = int(doctor_match.group(1))
+    return filters
+
+def _format_availability(items: list[dict], filters: dict) -> str:
+    """Présente les disponibilités et les filtres réellement recherchés."""
+    scope = []
+    if filters.get("specialty"):
+        scope.append(filters["specialty"])
+    date_from = filters.get("date_from")
+    date_to = filters.get("date_to")
+    if date_from and date_to:
+        scope.append(f"le {_format_date(date_from)}" if date_from == date_to else f"du {_format_date(date_from)} au {_format_date(date_to)}")
+    elif date_from:
+        scope.append(f"à partir du {_format_date(date_from)}")
+    elif date_to:
+        scope.append(f"jusqu'au {_format_date(date_to)}")
+    if filters.get("doctor_id") is not None:
+        scope.append(f"médecin n° {filters['doctor_id']}")
+    qualifier = f" pour {' '.join(scope)}" if scope else ""
+    if not items:
+        return f"Aucun créneau libre trouvé{qualifier}."
+    lines = "\n".join(
+        f"- {item['start_at']} — {item['full_name']} ({item['specialty']}, créneau {item['id']})"
+        for item in items
+    )
+    return f"Créneaux libres{qualifier} :\n{lines}"
 
 def _finish(answer: str, stream_final: bool) -> dict:
     """Retourne une réponse factuelle, en fragments si demandé."""
@@ -146,15 +217,11 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
             return request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
     availability_request = re.search(r"\b(disponibilités|quels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)|créneaux?.{0,15}(?:disponibles|libres))\b", text, re.I)
     if availability_request:
-        specialty = "cardiologie" if re.search(r"cardiologie", text, re.I) else "médecine générale" if re.search(r"médecine générale|médecin généraliste", text, re.I) else None
-        date_match = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
-        filters = {"specialty": specialty, "date_from": date_match.group(1) if date_match else None, "date_to": date_match.group(1) if date_match else None}
+        filters = _availability_filters_from_text(text)
         payload = FUNCTIONS["list_availability"](user, **filters)
         if not payload.get("ok"):
             return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
-        items=payload.get("items", [])
-        answer = "Aucun créneau libre trouvé pour ces filtres." if not items else "Créneaux libres :\n" + "\n".join(f"- {item['start_at']} — {item['full_name']} ({item['specialty']}, créneau {item['id']})" for item in items)
-        return _finish(answer, stream_final)
+        return _finish(_format_availability(payload.get("items", []), filters), stream_final)
     appointment_list_request = re.search(r"\b(?:liste|affiche|montre|voir|consulte|consulter).{0,20}\b(?:mes\s+)?rendez-vous\b", text, re.I)
     if appointment_list_request:
         payload = FUNCTIONS["list_appointments"](user)
@@ -255,6 +322,8 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
                         return _finish("Arguments d'outil invalides : JSON illisible.", stream_final)
                 if not isinstance(args, dict):
                     return _finish("Arguments d'outil invalides : un objet est attendu.", stream_final)
+                if name == "list_availability":
+                    args = _availability_filters_from_text(text)
                 tool_start=time.perf_counter()
                 if name not in allowed_tools(user["role"]):
                     payload={"ok":False,"error":"Outil non autorisé"}
@@ -280,8 +349,7 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
                     return {"ok":True,"pending":payload["pending"]}
                 if name == "list_availability":
                     items=payload.get("items", [])
-                    answer = "Aucun créneau libre trouvé pour ces filtres." if not items else "Créneaux libres :\n" + "\n".join(f"- {item['start_at']} — {item['full_name']} ({item['specialty']}, créneau {item['id']})" for item in items)
-                    return _finish(answer, stream_final)
+                    return _finish(_format_availability(items, args), stream_final)
                 if name == "list_appointments":
                     items=payload.get("items", [])
                     answer = _format_appointments(user, items)

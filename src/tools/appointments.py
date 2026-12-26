@@ -39,7 +39,13 @@ def _patient_id(user: dict, requested: int | None) -> int:
 def _normalize_specialty(value: str) -> str:
     """Compare une spécialité sans tenir compte des accents ni de la casse."""
     decomposed = unicodedata.normalize("NFKD", value.casefold())
-    return "".join(char for char in decomposed if not unicodedata.combining(char))
+    plain = "".join(char for char in decomposed if not unicodedata.combining(char))
+    plain = " ".join(plain.split())
+    if plain in {"cardiologue", "cardiologues", "cardiologie", "cardiology", "cardiologist"}:
+        return "cardiologie"
+    if plain in {"generaliste", "generalistes", "medecin generaliste", "medecine generale"}:
+        return "medecine generale"
+    return plain
 
 def _valid_slot_time(value: str) -> bool:
     """Vérifie les horaires d'ouverture sans supprimer le créneau."""
