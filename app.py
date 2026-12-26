@@ -76,14 +76,24 @@ else:
                 if result.get("pending"):
                     st.session_state.pending_action = result["pending"]
     if st.session_state.get("pending_action"):
-        st.warning("Confirmez-vous cette modification de rendez-vous ?")
+        pending = st.session_state.pending_action
+        action_labels = {
+            "book": "Confirmez-vous cette réservation ?",
+            "cancel": "Confirmez-vous cette annulation ?",
+            "reschedule": "Confirmez-vous ce déplacement ?",
+        }
+        st.warning(
+            f"{action_labels.get(pending.get('action'), 'Confirmez-vous cette action ?')}\n\n"
+            f"{pending.get('summary', 'Vérifiez les détails avant de confirmer.')}"
+        )
         col1, col2 = st.columns(2)
-        if col1.button("Confirmer", key="confirm_change"):
-            outcome = execute_change(user, st.session_state.pending_action)
-            st.session_state.messages.append({"role":"assistant","content":outcome.get("message", outcome.get("error", "Action terminée"))})
+        if col1.button("Confirmer l’action", key="confirm_change"):
+            outcome = execute_change(user, pending)
+            message = outcome.get("message", outcome.get("error", "Action terminée"))
+            st.session_state.messages.append({"role": "assistant", "content": message})
             del st.session_state.pending_action
             st.rerun()
-        if col2.button("Annuler", key="decline_change"):
+        if col2.button("Ne pas confirmer", key="decline_change"):
             del st.session_state.pending_action
             st.info("Action abandonnée.")
     if user["role"] == "medecin":

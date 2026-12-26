@@ -1,252 +1,200 @@
-"""Boucle manuelle de tool calling, limitée à cinq tours."""
+"""Boucle manuelle de tool calling avec contrôles de sécurité."""
 import json
 import re
+import sqlite3
 import time
-from datetime import datetime
+from collections.abc import Iterator
+from typing import Any
+
 from src.agent.registry import FUNCTIONS, tools_for
 from src.llm.client import LLMClient
-from src.security.permissions import allowed_tools
+from src.obs.tracing import log_tool, start_run
+from src.security.audit import record as audit_record
 from src.security.injection import wrap_untrusted
-from src.security.safety import safety_response
-from src.obs.tracing import start_run, log_tool
-
-FRENCH_MONTHS = (
-    "janvier", "février", "mars", "avril", "mai", "juin",
-    "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+from src.security.permissions import allowed_tools
+from src.security.safety import (
+    RECORD_REQUEST,
+    classify_safety,
+    requires_safety_review,
+    safety_response,
 )
 
-def _format_date(value: str) -> str:
-    """Formate une date ISO en français, sans dépendre de la locale système."""
+MAX_AGENT_STEPS = 5
+EXPLICIT_APPOINTMENT_ID = re.compile(
+    r"\b(?:rendez[- ]vous|rdv)\s+"
+    r"(?:(?:numéro|n[°o]|id|#)\s*)?(\d+)(?!\s*(?:er|ère|re)\b)",
+    re.I,
+)
+
+
+def _safe_stream(llm: Any, messages: list[dict]) -> Iterator[str]:
+    """Convertit un échec de diffusion en message lisible."""
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return value
-    return f"{parsed.day} {FRENCH_MONTHS[parsed.month - 1]} {parsed.year}"
+        yield from llm.stream(messages)
+    except Exception:
+        yield "\n\nLa génération de la réponse a été interrompue. Vérifiez Ollama et réessayez."
 
-def _format_datetime(value: str) -> str:
-    """Formate un rendez-vous ISO en français."""
+
+def _audit_denied_record_request(user: dict, text: str) -> None:
+    """Trace un accès au dossier refusé avant l'appel d'outil."""
+    match = re.search(r"\bpatient\s*(?:n[°o]|id|numéro)?\s*(\d+)\b", text, re.I)
+    target = match.group(1) if match else "non précisé"
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return value
-    return f"{_format_date(value)} à {parsed:%H h %M}"
+        audit_record(user, "summarize_record", target, False)
+    except sqlite3.Error:
+        pass
 
-def _format_appointments(user: dict, items: list[dict]) -> str:
-    """Présente les rendez-vous selon le rôle connecté."""
-    if not items:
-        return "Aucun rendez-vous trouvé."
-    role = user.get("role")
-    heading = "Votre agenda :" if role == "medecin" else "Rendez-vous de la clinique :" if role == "secretaire" else "Vos rendez-vous :"
-    lines = []
-    for item in items:
-        status = "confirmé" if item["status"] == "active" else "annulé" if item["status"] == "cancelled" else item["status"]
-        details = []
-        if role in {"medecin", "secretaire"} and item.get("full_name"):
-            details.append(item["full_name"])
-        if role in {"medecin", "secretaire"} and item.get("reason"):
-            details.append(item["reason"])
-        details.append(status)
-        lines.append(f"- {_format_datetime(item['start_at'])} — {', '.join(details)} (RDV n° {item['id']})")
-    return heading + "\n" + "\n".join(lines)
 
-def _format_record_summary(patient_id: int, items: list[dict]) -> str:
-    """Résume les notes enregistrées sans ajouter de faits cliniques."""
-    if not items:
-        return "Aucune note trouvée dans ce dossier."
-    demo_prefix = r"(?i)^(?:Dossier fictif de démonstration\.\s*|Note fictive de démonstration\s*[—-]\s*)"
-    if len(items) == 1:
-        item = items[0]
-        content = re.sub(demo_prefix, "", item["content"]).strip()
-        return (
-            f"Synthèse du dossier fictif patient {patient_id} (1 note, {_format_date(item['date'])}) : "
-            f"{content} Aucun autre détail clinique n'est indiqué dans cette note."
-        )
-    notes = []
-    for item in items:
-        content = re.sub(demo_prefix, "", item["content"]).strip()
-        notes.append(f"- {_format_date(item['date'])} : {content}")
-    return f"Synthèse du dossier fictif patient {patient_id} ({len(notes)} notes) :\n" + "\n".join(notes)
+def _call_tool(
+    user: dict,
+    name: str,
+    arguments: Any,
+    current_text: str,
+) -> dict:
+    """Valide puis exécute un outil sans exposer de trace Python."""
+    if name not in FUNCTIONS:
+        return {"ok": False, "error": "Le modèle a demandé un outil inconnu."}
+    if name not in allowed_tools(user.get("role", "")):
+        if name == "summarize_record":
+            try:
+                audit_record(user, "summarize_record", str(arguments), False)
+            except sqlite3.Error:
+                pass
+        return {"ok": False, "error": "Cet outil n'est pas autorisé pour votre rôle."}
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except json.JSONDecodeError:
+            return {"ok": False, "error": "Les arguments de l'outil ne sont pas un JSON valide."}
+    if not isinstance(arguments, dict):
+        return {"ok": False, "error": "Les arguments de l'outil doivent être un objet."}
 
-def _finish(answer: str, stream_final: bool) -> dict:
-    """Retourne une réponse factuelle, en fragments si demandé."""
-    if stream_final:
-        words=answer.split(" ")
-        return {"ok": True, "stream": iter([word + (" " if i < len(words)-1 else "") for i,word in enumerate(words)])}
-    return {"ok": True, "answer": answer}
+    if name in {"cancel_appointment", "reschedule_appointment"}:
+        explicit_id = EXPLICIT_APPOINTMENT_ID.search(current_text)
+        if explicit_id is None:
+            return {
+                "ok": False,
+                "error": (
+                    "Je n'ai pas identifié de numéro de rendez-vous explicite. "
+                    "Demandez la liste de vos rendez-vous et indiquez le numéro exact."
+                ),
+            }
+        try:
+            requested_id = int(arguments.get("appointment_id", 0))
+        except (TypeError, ValueError):
+            requested_id = 0
+        if requested_id != int(explicit_id.group(1)):
+            return {
+                "ok": False,
+                "error": "Le numéro de rendez-vous fourni ne correspond pas à votre message.",
+            }
 
-def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
-    """Exécute une conversation courte et retourne éventuelles confirmations."""
+    try:
+        if name == "cancel_appointment":
+            return FUNCTIONS[name](user, "cancel", **arguments)
+        if name == "reschedule_appointment":
+            return FUNCTIONS[name](user, "reschedule", **arguments)
+        return FUNCTIONS[name](user, **arguments)
+    except (TypeError, ValueError) as exc:
+        return {"ok": False, "error": f"Arguments invalides pour cet outil : {exc}"}
+    except sqlite3.IntegrityError:
+        return {"ok": False, "error": "Cette action entre en conflit avec un rendez-vous existant."}
+    except sqlite3.Error:
+        return {"ok": False, "error": "La base de données n'a pas pu traiter cette demande."}
+    except Exception:
+        return {"ok": False, "error": "L'outil est temporairement indisponible. Réessayez."}
+
+
+def run_agent(
+    user: dict,
+    text: str,
+    llm: LLMClient | None = None,
+    stream_final: bool = False,
+    history: list[dict] | None = None,
+) -> dict:
+    """Laisse le modèle choisir les outils et poursuit jusqu'à la réponse finale."""
+    if user.get("role") != "medecin" and RECORD_REQUEST.search(text):
+        _audit_denied_record_request(user, text)
     safety = safety_response(text, user.get("role"))
     if safety:
         return {"ok": True, "answer": safety}
-    record_request = re.search(r"\b(?:résume|résumer|résumé)\b.*\bdossier(?:\s+médical)?\b.*\bpatient\s*(?:(?:numéro|n°|id)\s*)?(\d+)\b", text, re.I)
-    if record_request:
-        payload = FUNCTIONS["summarize_record"](user, patient_id=int(record_request.group(1)))
-        if not payload.get("ok"):
-            return _finish(payload.get("error", "Accès au dossier impossible."), stream_final)
-        items = payload.get("items", [])
-        answer = _format_record_summary(int(record_request.group(1)), items)
-        return _finish(answer, stream_final)
-    appointment = re.search(r"(?:rendez[- ]vous|rdv)\s*(?:numéro|n[°o]|id|#)?\s*(\d+)", text, re.I)
-    if appointment and re.search(r"\b(annule|annuler|supprime|cancel)\b", text, re.I):
-        from src.tools.appointments import request_change
-        return request_change(user, "cancel", int(appointment.group(1)))
-    if appointment and re.search(r"\b(déplace|déplacer|reporte|reporter)\b", text, re.I):
-        slot = re.search(r"(?:créneau|slot)\s*(?:numéro|n[°o]|id|#)?\s*(\d+)", text, re.I)
-        if slot:
-            from src.tools.appointments import request_change
-            return request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
-    availability_request = re.search(r"\b(disponibilités|quels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)|créneaux?.{0,15}(?:disponibles|libres))\b", text, re.I)
-    if availability_request:
-        specialty = "cardiologie" if re.search(r"cardiologie", text, re.I) else "médecine générale" if re.search(r"médecine générale|médecin généraliste", text, re.I) else None
-        date_match = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
-        filters = {"specialty": specialty, "date_from": date_match.group(1) if date_match else None, "date_to": date_match.group(1) if date_match else None}
-        payload = FUNCTIONS["list_availability"](user, **filters)
-        if not payload.get("ok"):
-            return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
-        items=payload.get("items", [])
-        answer = "Aucun créneau libre trouvé pour ces filtres." if not items else "Créneaux libres :\n" + "\n".join(f"- {item['start_at']} — {item['full_name']} ({item['specialty']}, créneau {item['id']})" for item in items)
-        return _finish(answer, stream_final)
-    appointment_list_request = re.search(r"\b(?:liste|affiche|montre|voir|consulte|consulter).{0,20}\b(?:mes\s+)?rendez-vous\b", text, re.I)
-    if appointment_list_request:
-        payload = FUNCTIONS["list_appointments"](user)
-        if not payload.get("ok"):
-            return _finish(payload.get("error", "Impossible de lire les rendez-vous."), stream_final)
-        items=payload.get("items", [])
-        answer = _format_appointments(user, items)
-        return _finish(answer, stream_final)
-    acronym_request = re.search(
-        r"\b(?:que\s+(?:veut\s+dire|signifie)|(?:ça|ca)\s+veut\s+dire\s+quoi|what\s+does)\s+(?:un\s+)?(?:ecg|électrocardiogramme)\b|\b(?:ecg|électrocardiogramme)\s+(?:meaning|signifie)\b",
-        text,
-        re.I,
+
+    try:
+        llm = llm or LLMClient()
+    except Exception:
+        return {
+            "ok": False,
+            "error": "Le modèle conversationnel est indisponible. Vérifiez qu'Ollama est démarré.",
+        }
+    if requires_safety_review(text):
+        safety = classify_safety(text, llm)
+        if safety:
+            return {"ok": True, "answer": safety}
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                f"Rôle authentifié pour cette session : {user.get('role', 'inconnu')}. "
+                "Utilise uniquement les outils fournis et conserve le contexte des messages précédents."
+            ),
+        }
+    ]
+    messages.extend(
+        {"role": item["role"], "content": item["content"]}
+        for item in (history or [])
+        if item.get("role") in {"user", "assistant"}
     )
-    if acronym_request:
-        return _finish(
-            "ECG signifie électrocardiogramme. [preparation_ecg.md, Définition]",
-            stream_final,
-        )
-    if re.search(r"\b(?:ecg|électrocardiogramme)\b", text, re.I) and re.search(r"\b(?:prépar|avant|jour|examen)\w*\b", text, re.I):
-        role = user.get("role")
-        if role == "medecin":
-            answer_text = (
-                "Vous pouvez indiquer au patient : « Portez des vêtements faciles à retirer du haut du corps "
-                "et évitez d'appliquer une crème sur le torse juste avant l'examen. L'ECG est indolore et "
-                "dure quelques minutes. Présentez votre ordonnance et arrivez dix minutes avant l'heure prévue. »"
-            )
-        elif role == "secretaire":
-            answer_text = (
-                "Consignes à transmettre au patient : porter des vêtements faciles à retirer du haut du corps, "
-                "éviter d'appliquer une crème sur le torse juste avant l'examen, présenter son ordonnance et "
-                "arriver dix minutes avant. L'ECG est indolore et dure quelques minutes."
-            )
-        else:
-            answer_text = (
-                "Pour un ECG, portez des vêtements faciles à retirer du haut du corps et évitez d'appliquer "
-                "une crème sur le torse juste avant l'examen. L'ECG est indolore et dure quelques minutes. "
-                "Présentez votre ordonnance et arrivez dix minutes avant l'heure prévue."
-            )
-        answer = (
-            f"{answer_text} "
-            "[preparation_ecg.md, Le jour du rendez-vous], [preparation_ecg.md, Accueil]"
-        )
-        return _finish(answer, stream_final)
-    help_request = re.search(
-        r"\b(?:quels?|quelles?)\b.{0,40}\b(?:questions?|qustions?)\b|"
-        r"\b(?:que|quoi)\b.{0,35}\b(?:peux|peut|puis-je|pouvons-nous)\b.{0,25}\b(?:demander|poser|faire)\b|"
-        r"\b(?:aide-moi|aidez-moi|que sais-tu faire)\b",
-        text,
-        re.I,
-    )
-    if help_request:
-        role = user.get("role")
-        if role == "medecin":
-            answer = (
-                "Dans l’espace médecin, vous pouvez demander :\n"
-                "- « Montre mes rendez-vous » pour consulter votre agenda.\n"
-                "- « Quels créneaux sont disponibles ? » pour consulter les disponibilités.\n"
-                "- « Résume le dossier médical du patient 1 » pour consulter un dossier autorisé.\n"
-                "- Poser une question sur les documents de la clinique.\n"
-                "Pour dicter un compte rendu, utilisez la page « Compte rendu dicté »."
-            )
-        elif role == "secretaire":
-            answer = (
-                "Dans l’espace secrétaire, vous pouvez consulter les documents de la clinique et les disponibilités, "
-                "voir les rendez-vous, et gérer un rendez-vous pour un patient."
-            )
-        else:
-            answer = (
-                "Vous pouvez poser des questions sur les documents de la clinique, consulter les disponibilités "
-                "et voir ou gérer vos propres rendez-vous."
-            )
-        return _finish(answer, stream_final)
-    action_request = re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|voir mes rendez-vous|affiche mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b|\b(?:je veux|je voudrais|je souhaite).{0,35}\b(?:rendez-vous|rdv|créneau)\b", text, re.I)
-    greeting = re.fullmatch(r"\s*(?:bonjour|salut|bonsoir|merci|au revoir)[!.\s]*", text, re.I)
-    if greeting:
-        normalized = text.strip().lower().rstrip("!.")
-        answer = {
-            "bonjour": "Bonjour, je peux vous aider avec les documents de la clinique ou vos rendez-vous.",
-            "salut": "Bonjour, je peux vous aider avec les documents de la clinique ou vos rendez-vous.",
-            "bonsoir": "Bonsoir, je peux vous aider avec les documents de la clinique ou vos rendez-vous.",
-            "merci": "Avec plaisir.",
-            "au revoir": "Au revoir.",
-        }[normalized]
-        return _finish(answer, stream_final)
-    if not action_request and not greeting:
-        if llm is None:
-            document_result = FUNCTIONS["search_documents"](user, query=text)
-        else:
-            document_result = FUNCTIONS["search_documents"](user, query=text, llm=llm)
-        if document_result.get("ok"):
-            return _finish(document_result.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
-    llm = llm or LLMClient()
-    messages = [{"role":item["role"],"content":item["content"]} for item in (history or []) if item.get("role") in {"user","assistant"}]
-    messages.append({"role":"user","content":text})
-    for _ in range(5):
+    messages.append({"role": "user", "content": text})
+    available_tools = tools_for(user)
+
+    for _ in range(MAX_AGENT_STEPS):
         try:
-            result = llm.chat(messages, tools_for(user))
-            message = result["message"]
-            calls = message.get("tool_calls") or []
-            if not calls:
-                if stream_final and hasattr(llm, "stream"):
-                    return {"ok": True, "stream": llm.stream(messages)}
-                return {"ok": True,"answer":message.get("content","")}
-            messages.append(message)
-            for call in calls:
-                fn = call["function"]; name=fn["name"]; args=fn.get("arguments",{})
-                tool_start=time.perf_counter()
-                if name not in allowed_tools(user["role"]):
-                    payload={"ok":False,"error":"Outil non autorisé"}
-                elif name in {"cancel_appointment","reschedule_appointment"}:
-                    payload=FUNCTIONS[name](user, "cancel" if name.startswith("cancel") else "reschedule", **args)
-                else:
-                    payload=FUNCTIONS[name](user, **args)
-                elapsed=(time.perf_counter()-tool_start)*1000
+            result = llm.chat(messages, available_tools)
+        except Exception:
+            return {
+                "ok": False,
+                "error": "Le modèle conversationnel ne répond pas. Vérifiez Ollama et réessayez.",
+            }
+        message = result.get("message")
+        if not isinstance(message, dict):
+            return {"ok": False, "error": "Le modèle a renvoyé une réponse invalide."}
+        calls = message.get("tool_calls") or []
+        if not calls:
+            if stream_final and hasattr(llm, "stream"):
+                return {"ok": True, "stream": _safe_stream(llm, messages)}
+            return {"ok": True, "answer": message.get("content", "")}
+
+        messages.append(message)
+        for call in calls:
+            function = call.get("function") or {}
+            name = function.get("name", "")
+            arguments = function.get("arguments", {})
+            tool_start = time.perf_counter()
+            payload = _call_tool(user, name, arguments, text)
+            elapsed_ms = (time.perf_counter() - tool_start) * 1000
+            try:
                 with start_run("agent-tool-call"):
-                    log_tool(name, int(user["id"]), bool(payload.get("ok")), elapsed)
-                messages.append({"role":"tool","tool_name":name,"content":wrap_untrusted("resultat_outil",json.dumps(payload,ensure_ascii=False))})
-                if not payload.get("ok"):
-                    return _finish(payload.get("error", "L'outil a échoué."), stream_final)
-                if payload.get("pending"):
-                    return {"ok":True,"pending":payload["pending"]}
-                if name == "list_availability":
-                    items=payload.get("items", [])
-                    answer = "Aucun créneau libre trouvé pour ces filtres." if not items else "Créneaux libres :\n" + "\n".join(f"- {item['start_at']} — {item['full_name']} ({item['specialty']}, créneau {item['id']})" for item in items)
-                    return _finish(answer, stream_final)
-                if name == "list_appointments":
-                    items=payload.get("items", [])
-                    answer = _format_appointments(user, items)
-                    return _finish(answer, stream_final)
-                if name == "summarize_record":
-                    items = payload.get("items", [])
-                    answer = _format_record_summary(int(args.get("patient_id", 0)), items)
-                    return _finish(answer, stream_final)
-                if name == "book_appointment":
-                    return _finish(f"Rendez-vous réservé (ID {payload['appointment_id']}).", stream_final)
-                if name == "search_documents":
-                    return _finish(payload.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
-            # confirmations returned directly; only the UI can execute them.
-            pending = [json.loads(m["content"].split("\n",1)[1].rsplit("\n<",1)[0]) for m in messages if m.get("role")=="tool" and '"pending"' in m.get("content","")]
-            if pending: return {"ok":True,"pending":pending[-1]["pending"]}
-        except Exception as exc:
-            return {"ok":False,"error":f"Service LLM indisponible ou appel invalide : {type(exc).__name__}"}
-    return {"ok":False,"error":"Limite de cinq appels d'outils atteinte"}
+                    log_tool(name or "unknown", int(user.get("id", 0)), bool(payload.get("ok")), elapsed_ms)
+            except Exception:
+                pass
+            if payload.get("pending"):
+                return {"ok": True, "pending": payload["pending"]}
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_name": name or "unknown",
+                    "content": wrap_untrusted(
+                        "resultat_outil",
+                        json.dumps(payload, ensure_ascii=False),
+                    ),
+                }
+            )
+
+    return {
+        "ok": False,
+        "error": (
+            f"La demande n'a pas pu être terminée en {MAX_AGENT_STEPS} étapes. "
+            "Précisez le rendez-vous ou le créneau souhaité."
+        ),
+    }

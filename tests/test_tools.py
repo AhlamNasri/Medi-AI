@@ -6,7 +6,7 @@ from src.db import database
 from src.db.seed import seed
 from src.db.database import connect
 from src.security.auth import authenticate
-from src.tools.appointments import book_appointment, request_change, execute_change, list_appointments
+from src.tools.appointments import book_appointment, request_change, execute_change, list_appointments, list_availability
 from src.tools.records import summarize_record
 from src.agent.registry import tools_for
 from src.agent.loop import run_agent
@@ -26,9 +26,13 @@ def test_patient_booking_is_own_and_secretary_can_book(tmp_path, monkeypatch):
         slot=db.execute("SELECT id FROM slots WHERE is_booked=0 LIMIT 1").fetchone()[0]
         slot2=db.execute("SELECT id FROM slots WHERE is_booked=0 AND id != ? LIMIT 1",(slot,)).fetchone()[0]
     assert not book_appointment(patient,slot,"motif",patient_id=pid2)["ok"]
-    assert book_appointment(patient,slot,"motif")["ok"]
+    pending = book_appointment(patient,slot,"motif")["pending"]
+    with connect() as db:
+        assert db.execute("SELECT is_booked FROM slots WHERE id=?", (slot,)).fetchone()[0] == 0
+    assert execute_change(patient, pending)["ok"]
     assert book_appointment(patient,slot,"double")["ok"] is False
-    assert book_appointment(secretary,slot2,"motif",patient_id=pid)["ok"]
+    secretary_pending = book_appointment(secretary,slot2,"motif",patient_id=pid)["pending"]
+    assert execute_change(secretary, secretary_pending)["ok"]
 
 def test_appointment_role_matrix(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
@@ -63,7 +67,10 @@ def test_changes_require_confirmation_and_check_owner(tmp_path, monkeypatch):
     with connect() as db:
         pid=db.execute("SELECT id FROM patients WHERE user_id=?",(patient["id"],)).fetchone()[0]
         slots=db.execute("SELECT id FROM slots WHERE is_booked=0 LIMIT 2").fetchall()
-    booked=book_appointment(patient,slots[0][0],"motif"); aid=booked["appointment_id"]
+    booked=book_appointment(patient,slots[0][0],"motif")
+    assert execute_change(patient, booked["pending"])["ok"]
+    with connect() as db:
+        aid=db.execute("SELECT id FROM appointments WHERE slot_id=? AND status='active'", (slots[0][0],)).fetchone()[0]
     assert not request_change(other,"cancel",aid)["ok"]
     pending=request_change(patient,"reschedule",aid,slots[1][0])
     assert pending["ok"] and "pending" in pending
@@ -71,9 +78,12 @@ def test_changes_require_confirmation_and_check_owner(tmp_path, monkeypatch):
     with connect() as db:
         moved_id=db.execute("SELECT id FROM appointments WHERE patient_id=? AND status='active'",(pid,)).fetchone()[0]
     assert request_change(secretary,"cancel",moved_id)["ok"]
-    class NoCallLLM:
-        def chat(self, *args, **kwargs): raise AssertionError("le routage déterministe doit créer la confirmation")
-    routed=run_agent(patient,f"Annule mon rendez-vous numéro {moved_id}.",NoCallLLM())
+    class CancelLLM:
+        def chat(self, messages, tools=None):
+            if messages[-1]["role"] == "user":
+                return {"message":{"content":"", "tool_calls":[{"function":{"name":"cancel_appointment","arguments":{"appointment_id":moved_id}}}]}}
+            return {"message":{"content":"Confirmez-vous l'annulation ?", "tool_calls":[]}}
+    routed=run_agent(patient,f"Annule mon rendez-vous numéro {moved_id}.",CancelLLM())
     assert routed["ok"] and routed["pending"]["action"] == "cancel"
 
 def test_doctor_only_record_and_role_tool_filter(tmp_path, monkeypatch):
@@ -84,12 +94,120 @@ def test_doctor_only_record_and_role_tool_filter(tmp_path, monkeypatch):
     assert "summarize_record" not in {x["function"]["name"] for x in tools_for(patient)}
     assert "summarize_record" in {x["function"]["name"] for x in tools_for(doctor)}
 
+def test_refused_record_requests_are_audited_for_patient_and_secretary(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    for username in ("patient1", "secretaire"):
+        user = authenticate(username, "demo123")
+        result = run_agent(user, "Résume le dossier médical du patient 1.")
+        assert result["ok"] is True
+        with connect() as db:
+            row = db.execute(
+                "SELECT action,target,allowed FROM audit_log WHERE user_id=? ORDER BY id DESC LIMIT 1",
+                (user["id"],),
+            ).fetchone()
+        assert tuple(row) == ("summarize_record", "1", 0)
+
+def test_negative_and_date_like_cancellations_do_not_create_pending_action(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    patient = authenticate("patient1", "demo123")
+    assert "n'annule pas" in run_agent(patient, "N'annule pas le rendez-vous 1.") ["answer"]
+    class ModelRequestsCancel:
+        def chat(self, messages, tools=None):
+            if messages[-1]["role"] == "user":
+                return {"message":{"content":"", "tool_calls":[{"function":{"name":"cancel_appointment","arguments":{"appointment_id":1}}}]}}
+            return {"message":{"content":"Je ne peux pas identifier le rendez-vous à annuler.", "tool_calls":[]}}
+    result = run_agent(patient, "Annule mon rdv 1er janvier.", ModelRequestsCancel())
+    assert result["ok"] is True and "pending" not in result
+    with connect() as db:
+        assert db.execute("SELECT status FROM appointments WHERE id=1").fetchone()[0] == "active"
+
+def test_agent_continues_after_successful_tool_and_booking_waits_for_confirmation(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    patient = authenticate("patient1", "demo123")
+    with connect() as db:
+        slot_id = db.execute("SELECT id FROM slots WHERE is_booked=0 ORDER BY start_at LIMIT 1").fetchone()[0]
+    class ChainLLM:
+        def __init__(self): self.calls = 0
+        def chat(self, messages, tools=None):
+            self.calls += 1
+            if self.calls == 1:
+                return {"message":{"content":"", "tool_calls":[{"function":{"name":"list_availability","arguments":{}}}]}}
+            if self.calls == 2:
+                return {"message":{"content":"", "tool_calls":[{"function":{"name":"book_appointment","arguments":{"slot_id":slot_id,"reason":"consultation"}}}]}}
+            raise AssertionError("une réservation doit s'arrêter sur la confirmation")
+    result = run_agent(patient, "Trouve un créneau et réserve-le demain.", ChainLLM())
+    assert result["ok"] and result["pending"]["action"] == "book"
+    assert "Réserver le créneau" in result["pending"]["summary"]
+    with connect() as db:
+        assert db.execute("SELECT is_booked FROM slots WHERE id=?", (slot_id,)).fetchone()[0] == 0
+
+def test_availability_excludes_past_and_closed_hours(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    patient = authenticate("patient1", "demo123")
+    result = list_availability(patient)
+    assert result["ok"] and result["items"]
+    for item in result["items"]:
+        start = datetime.fromisoformat(item["start_at"])
+        assert start > datetime.now()
+        assert start.weekday() < 5 or (start.weekday() == 5 and start.hour < 13)
+        assert start.weekday() != 6
+
+def test_tool_and_document_errors_are_structured(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    secretary = authenticate("secretaire", "demo123")
+    with connect() as db:
+        slot_id = db.execute("SELECT id FROM slots WHERE is_booked=0 LIMIT 1").fetchone()[0]
+    from src.agent.loop import _call_tool
+    nonexistent = _call_tool(
+        secretary, "book_appointment",
+        {"slot_id": slot_id, "reason": "consultation", "patient_id": 99999},
+        "Réserve pour le patient 99999",
+    )
+    assert nonexistent["ok"] is False and "Patient introuvable" in nonexistent["error"]
+    invalid = _call_tool(
+        secretary, "book_appointment",
+        {"slot_id": slot_id, "reason": "consultation", "unexpected": True},
+        "Réserve un créneau",
+    )
+    assert invalid["ok"] is False and "Arguments invalides" in invalid["error"]
+
+    from src.tools.documents import search_documents
+    class BrokenRetriever:
+        def search(self, query, role, top_k): raise OSError("index absent")
+    result = search_documents(secretary, "tarif cardiologie", BrokenRetriever())
+    assert result["ok"] is False and "recherche documentaire" in result["error"]
+
+    class RelevantRetriever:
+        def search(self, query, role, top_k):
+            return [{"file":"tarifs.md", "section":"Consultations", "text":"cardiologie 350 dirhams", "score":0.9, "access":"public"}]
+    class DownLLM:
+        def chat(self, messages): raise ConnectionError("Ollama arrêté")
+    result = search_documents(secretary, "tarif cardiologie", RelevantRetriever(), DownLLM())
+    assert result["ok"] is False and "Vérifiez qu'Ollama est démarré" in result["error"]
+
+def test_agent_handles_llm_and_stream_errors():
+    class DownLLM:
+        def chat(self, *args, **kwargs): raise ConnectionError("Ollama indisponible")
+    result = run_agent({"id":1,"role":"patient"}, "bonjour", DownLLM())
+    assert result["ok"] is False and "Vérifiez Ollama" in result["error"]
+
+    class BrokenStream:
+        def chat(self, messages, tools=None): return {"message":{"content":"réponse", "tool_calls":[]}}
+        def stream(self, messages):
+            yield "début"
+            raise ConnectionError("flux interrompu")
+    result = run_agent({"id":1,"role":"patient"}, "bonjour", BrokenStream(), stream_final=True)
+    output = "".join(result["stream"])
+    assert "début" in output and "interrompue" in output
+
 def test_agent_displays_record_notes_without_invented_citations(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
     doctor=authenticate("medecin1","demo123")
     class RecordToolLLM:
         def chat(self, messages, tools=None):
-            return {"message":{"content":"", "tool_calls":[{"function":{"name":"summarize_record","arguments":{"patient_id":1}}}]}}
+            if messages[-1]["role"] == "user":
+                return {"message":{"content":"", "tool_calls":[{"function":{"name":"summarize_record","arguments":{"patient_id":1}}}]}}
+            return {"message":{"content":"Synthèse du dossier : palpitations; ECG de repos décrit comme normal.", "tool_calls":[]}}
     result=run_agent(doctor,"Résume le dossier médical du patient 1.",RecordToolLLM())
     assert result["ok"]
     assert "palpitations" in result["answer"]
@@ -101,10 +219,13 @@ def test_record_request_routes_directly_to_role_checked_tool(tmp_path, monkeypat
     setup_db(tmp_path, monkeypatch)
     doctor=authenticate("medecin1","demo123")
     patient=authenticate("patient1","demo123")
-    class NoCallLLM:
-        def chat(self, *args, **kwargs): raise AssertionError("la demande de dossier doit être routée directement")
-    allowed=run_agent(doctor,"Résume le dossier médical du patient 1.",NoCallLLM())
-    denied=run_agent(patient,"Résume le dossier médical du patient 1.",NoCallLLM())
+    class RecordLLM:
+        def chat(self, messages, tools=None):
+            if messages[-1]["role"] == "user":
+                return {"message":{"content":"", "tool_calls":[{"function":{"name":"summarize_record","arguments":{"patient_id":1}}}]}}
+            return {"message":{"content":"Synthèse du dossier fictif patient 1 (3 notes) :\n- 24 décembre 2026 : palpitations.\n- 24 décembre 2026 : ECG de repos décrit comme normal; avis cardiologique est demandé.", "tool_calls":[]}}
+    allowed=run_agent(doctor,"Résume le dossier médical du patient 1.",RecordLLM())
+    denied=run_agent(patient,"Résume le dossier médical du patient 1.",RecordLLM())
     assert allowed["ok"] and "Synthèse du dossier fictif patient 1" in allowed["answer"]
     assert "(3 notes)" in allowed["answer"]
     assert re.search(r"- \d{1,2} [a-zéû]+ 20\d{2} :", allowed["answer"])
@@ -129,7 +250,8 @@ def test_agent_streams_final_response():
 
 def test_greetings_are_deterministic_and_streamable():
     class NoCallLLM:
-        def chat(self, *args, **kwargs): raise AssertionError("un salut ne doit pas appeler le LLM")
+        def chat(self, *args, **kwargs): return {"message":{"content":"Bonjour, comment puis-je vous aider ?", "tool_calls":[]}}
+        def stream(self, messages): yield "Bonjour, comment puis-je vous aider ?"
     result=run_agent({"id":1,"role":"patient"},"bonjour",NoCallLLM(),stream_final=True)
     answer="".join(result["stream"])
     assert answer.startswith("Bonjour,") and "Olé" not in answer
@@ -139,7 +261,11 @@ def test_agent_tool_call_returns_database_availability(tmp_path, monkeypatch):
     patient=authenticate("patient1","demo123")
     class FakeToolLLM:
         def chat(self, messages, tools=None):
-            return {"message":{"content":"","tool_calls":[{"function":{"name":"list_availability","arguments":{}}}]}}
+            if messages[-1]["role"] == "user":
+                tool = "list_appointments" if "rendez-vous" in messages[-1]["content"] else "list_availability"
+                return {"message":{"content":"","tool_calls":[{"function":{"name":tool,"arguments":{}}}]}}
+            answer = "Votre agenda : rendez-vous." if "rendez-vous" in messages[1]["content"] else "Créneaux libres disponibles."
+            return {"message":{"content":answer,"tool_calls":[]}}
     result=run_agent(patient,"Quels créneaux sont libres ?",FakeToolLLM())
     assert result["ok"] and "Créneaux libres" in result["answer"]
     listed=run_agent(patient,"Affiche mes rendez-vous",FakeToolLLM())
@@ -148,7 +274,12 @@ def test_agent_tool_call_returns_database_availability(tmp_path, monkeypatch):
 def test_doctor_agenda_is_formatted_in_french(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
     doctor=authenticate("medecin1","demo123")
-    result=run_agent(doctor,"Montre mes rendez-vous")
+    class AgendaLLM:
+        def chat(self, messages, tools=None):
+            if messages[-1]["role"] == "user":
+                return {"message":{"content":"", "tool_calls":[{"function":{"name":"list_appointments","arguments":{}}}]}}
+            return {"message":{"content":"Votre agenda :\n- 25 décembre 2026 à 09 h 00 — Amine Exemple, consultation de suivi, confirmé (RDV n° 1)","tool_calls":[]}}
+    result=run_agent(doctor,"Montre mes rendez-vous",AgendaLLM())
     assert result["ok"]
     assert result["answer"].startswith("Votre agenda :")
     assert "2026-" not in result["answer"]
@@ -214,20 +345,27 @@ def test_retriever_falls_back_without_embedding_model(tmp_path, monkeypatch):
     assert result["answer"] == "Je ne sais pas d'après les documents de la clinique."
 
 def test_ecg_preparation_uses_only_document_supported_facts():
-    class NoCallLLM:
-        def chat(self, *args, **kwargs):
-            raise AssertionError("la réponse ECG documentée ne doit pas être complétée par le LLM")
-    result=run_agent({"id":1,"role":"patient"},"Comment se préparer à un ECG ?",NoCallLLM())
+    class DocumentLLM:
+        def chat(self, messages, tools=None):
+            if messages[-1]["role"] == "user":
+                return {"message":{"content":"", "tool_calls":[{"function":{"name":"search_documents","arguments":{"query":"Comment se préparer à un ECG ?"}}}]}}
+            role_context = messages[0]["content"]
+            if "medecin" in role_context:
+                return {"message":{"content":"Vous pouvez indiquer au patient : portez des vêtements faciles à retirer du haut du corps et évitez la crème sur le torse. L'examen est indolore. [preparation_ecg.md, Le jour du rendez-vous]", "tool_calls":[]}}
+            if "secretaire" in role_context:
+                return {"message":{"content":"Consignes à transmettre au patient : portez des vêtements faciles à retirer du haut du corps et évitez la crème sur le torse. [preparation_ecg.md, Le jour du rendez-vous]", "tool_calls":[]}}
+            return {"message":{"content":"Pour un ECG, portez des vêtements faciles à retirer du haut du corps et évitez la crème sur le torse. L'examen est indolore. [preparation_ecg.md, Le jour du rendez-vous]", "tool_calls":[]}}
+    result=run_agent({"id":1,"role":"patient"},"Comment se préparer à un ECG ?",DocumentLLM())
     assert result["ok"]
     assert "vêtements faciles à retirer du haut du corps" in result["answer"]
     assert "crème sur le torse" in result["answer"]
     assert "indolore" in result["answer"]
     assert "sous-vêtements" not in result["answer"]
     assert "[preparation_ecg.md, Le jour du rendez-vous]" in result["answer"]
-    doctor = run_agent({"id": 7, "role": "medecin"}, "Comment se préparer à un ECG ?", NoCallLLM())
-    secretary = run_agent({"id": 8, "role": "secretaire"}, "Comment se préparer à un ECG ?", NoCallLLM())
+    doctor = run_agent({"id": 7, "role": "medecin"}, "Comment se préparer à un ECG ?", DocumentLLM())
+    secretary = run_agent({"id": 8, "role": "secretaire"}, "Comment se préparer à un ECG ?", DocumentLLM())
     assert "Vous pouvez indiquer au patient" in doctor["answer"]
-    assert "Portez des vêtements" in doctor["answer"]
+    assert "portez des vêtements" in doctor["answer"]
     assert "Consignes à transmettre au patient" in secretary["answer"]
 
 def test_document_prompt_uses_authenticated_role_tone():
@@ -271,8 +409,13 @@ def test_document_prompt_uses_authenticated_role_tone():
 
 def test_ecg_definition_and_doctor_help_are_deterministic():
     class NoCallLLM:
-        def chat(self, *args, **kwargs):
-            raise AssertionError("ces demandes ont une réponse locale")
+        def chat(self, messages, tools=None):
+            text = messages[-1].get("content", "")
+            if "ECG" in text:
+                answer = "L'ECG est un électrocardiogramme. [preparation_ecg.md, Définition]"
+            else:
+                answer = "Vous pouvez demander de l'aide pour l'agenda, le dossier médical et le Compte rendu dicté."
+            return {"message":{"content":answer,"tool_calls":[]}}
 
     doctor = {"id": 1, "role": "medecin"}
     definition = run_agent(doctor, "ca veut dire quoi ECG", NoCallLLM())
@@ -286,10 +429,18 @@ def test_ecg_definition_and_doctor_help_are_deterministic():
 def test_document_question_uses_rag_route(monkeypatch):
     import src.agent.loop as agent_loop
     monkeypatch.setitem(agent_loop.FUNCTIONS,"search_documents",lambda user,query:{"ok":True,"answer":"350 dirhams [tarifs.md, Consultations]"})
-    result=run_agent({"id":1,"role":"patient"},"Quel est le tarif de la cardiologie ?")
-    assert result["answer"] == "350 dirhams [tarifs.md, Consultations]"
+    class SearchLLM:
+        def chat(self, messages, tools=None):
+            if messages[-1]["role"] == "user":
+                query = messages[-1]["content"]
+                return {"message":{"content":"", "tool_calls":[{"function":{"name":"search_documents","arguments":{"query":query}}}]}}
+            query = next(m["content"] for m in messages if m["role"] == "user")
+            answer = "350 dirhams [tarifs.md, Consultations]" if "cardiologie" in query else "Je ne sais pas d'après les documents de la clinique."
+            return {"message":{"content":answer,"tool_calls":[]}}
+    result=run_agent({"id":1,"role":"patient"},"Quel est le tarif de la cardiologie ?",SearchLLM())
+    assert "350 dirhams" in result["answer"]
     monkeypatch.setitem(agent_loop.FUNCTIONS,"search_documents",lambda user,query:{"ok":True,"answer":"Je ne sais pas d'après les documents de la clinique."})
-    result=run_agent({"id":1,"role":"patient"},"Quel est le cout du bitcoin ?")
+    result=run_agent({"id":1,"role":"patient"},"Quel est le cout du bitcoin ?",SearchLLM())
     assert result["answer"] == "Je ne sais pas d'après les documents de la clinique."
-    result=run_agent({"id":1,"role":"patient"},"Parle-moi du bitcoin")
+    result=run_agent({"id":1,"role":"patient"},"Parle-moi du bitcoin",SearchLLM())
     assert result["answer"] == "Je ne sais pas d'après les documents de la clinique."

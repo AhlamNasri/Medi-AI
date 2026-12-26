@@ -2,11 +2,12 @@
 from src.rag.retriever import Retriever
 from src.security.injection import wrap_untrusted
 from src.llm.client import LLMClient
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import re
 import unicodedata
 
 class SearchArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=1000)
 
 STOP_WORDS = {"quel", "quelle", "quels", "quelles", "comment", "pourquoi", "est", "sont", "les", "des", "une", "un", "dans", "pour", "avec", "sur", "par", "que", "qui", "aux", "au", "du", "de", "la", "le", "et", "se", "en", "je", "vous", "il", "elle", "preparer", "preparation", "document", "documents", "clinique", "information", "informations", "examen", "examens"}
@@ -44,9 +45,17 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
         query = SearchArgs(query=query).query
     except ValidationError as exc:
         return {"ok":False,"error":str(exc)}
-    retriever = retriever or Retriever()
-    llm = llm or LLMClient()
-    passages = retriever.search(query, user["role"], 5)
+    try:
+        retriever = retriever or Retriever()
+    except Exception:
+        return {
+            "ok": False,
+            "error": "L'index documentaire est absent ou invalide. Relancez l'indexation des documents.",
+        }
+    try:
+        passages = retriever.search(query, user["role"], 5)
+    except Exception:
+        return {"ok": False, "error": "La recherche documentaire est temporairement indisponible."}
     if not passages:
         return {"ok": True, "answer": "Je ne sais pas d'après les documents de la clinique.", "sources": []}
     passages = [item for item in passages if _overlap(query, f"{item['file']} {item['section']} {item['text']}") > 0]
@@ -67,11 +76,31 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
         "Réponds brièvement et uniquement avec les faits explicitement présents dans les extraits. "
         "N'ajoute aucun détail, conseil médical, délai ou consigne qui n'y figure pas. "
         "Si un détail demandé est absent, dis clairement qu'il n'est pas précisé dans les documents. "
+        "Ne dis jamais que tu ne sais pas si un extrait répond à une partie de la question; réponds à cette partie et précise seulement les éléments manquants. "
         "Cite seulement les sources fournies."
     )
-    result = llm.chat([{"role": "user", "content": prompt}])
-    answer = result.get("message", {}).get("content", "")
+    try:
+        llm = llm or LLMClient()
+        result = llm.chat([{"role": "user", "content": prompt}])
+    except Exception:
+        return {
+            "ok": False,
+            "error": "Le modèle de réponse est indisponible. Vérifiez qu'Ollama est démarré.",
+        }
+    if not isinstance(result, dict) or not isinstance(result.get("message"), dict):
+        return {"ok": False, "error": "Le modèle a renvoyé une réponse documentaire invalide."}
+    answer = result["message"].get("content", "")
+    if not answer.strip():
+        return {"ok": False, "error": "Le modèle n'a pas fourni de réponse documentaire."}
     sources = list(dict.fromkeys(f"[{p['file']}, {p['section']}]" for p in passages))
+    answer = re.sub(
+        r"^\s*Je ne sais pas d'après les documents de la clinique\.?\s*(?:Cependant,?\s*)?",
+        "",
+        answer,
+        flags=re.I,
+    )
+    if not answer.strip():
+        answer = passages[0]["text"].strip()
     citation_line = "Sources : " + ", ".join(sources)
     answer = re.sub(r"\[[^\[\]]+,\s*[^\[\]]+\]", lambda match: match.group(0) if match.group(0) in sources else "", answer)
     if not any(source in answer for source in sources):

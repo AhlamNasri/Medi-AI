@@ -67,41 +67,65 @@ def _upgrade_patient_one_demo_record(db) -> None:
 def _ensure_demo_slots(db) -> None:
     """Ajoute de façon idempotente les créneaux des trente prochains jours."""
     doctors = db.execute("SELECT id FROM doctors ORDER BY id").fetchall()
-    start = datetime.now().replace(minute=0, second=0, microsecond=0) + timedelta(days=1)
+    first_day = datetime.now().date() + timedelta(days=1)
     for day in range(30):
+        slot_day = first_day + timedelta(days=day)
+        if slot_day.weekday() < 5:
+            hours = (9, 10, 11, 14, 15, 16, 17)
+        elif slot_day.weekday() == 5:
+            hours = (9, 10, 11, 12)
+        else:
+            continue
         for doctor in doctors:
-            for hour in (9, 10, 11, 14, 15, 16):
-                slot_time = (start + timedelta(days=day)).replace(hour=hour)
+            for hour in hours:
+                slot_time = datetime.combine(slot_day, datetime.min.time()).replace(hour=hour)
                 db.execute(
                     "INSERT OR IGNORE INTO slots(doctor_id,start_at) VALUES(?,?)",
                     (doctor["id"], slot_time.isoformat(timespec="minutes")),
                 )
+    _refresh_invalid_demo_appointments(db)
+    db.execute(
+        "DELETE FROM slots WHERE is_booked=0 "
+        "AND NOT EXISTS (SELECT 1 FROM appointments a WHERE a.slot_id=slots.id) "
+        "AND (strftime('%w',start_at)='0' OR "
+        "(strftime('%w',start_at)='6' AND CAST(strftime('%H',start_at) AS INTEGER)>=13))"
+    )
 
-def _refresh_expired_demo_appointments(db) -> None:
-    """Décale les trois rendez-vous initiaux seulement s'ils sont tous périmés."""
+def _valid_demo_start(value: str, now: datetime | None = None) -> bool:
+    """Vérifie qu'un rendez-vous de démonstration est futur et dans les horaires."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    if parsed <= (now or datetime.now()):
+        return False
+    hours = {9, 10, 11, 12} if parsed.weekday() == 5 else {9, 10, 11, 14, 15, 16, 17}
+    return parsed.weekday() < 6 and parsed.hour in hours and parsed.minute == 0
+
+def _refresh_invalid_demo_appointments(db) -> None:
+    """Déplace les anciens rendez-vous fictifs périmés ou hors horaires."""
     rows = db.execute(
         "SELECT a.id,a.patient_id,a.reason,s.id AS slot_id,s.doctor_id,s.start_at,u.username "
         "FROM appointments a JOIN slots s ON s.id=a.slot_id "
         "JOIN patients p ON p.id=a.patient_id JOIN users u ON u.id=p.user_id "
-        "WHERE a.status='active' AND u.username IN ('patient1','patient2','patient3') "
+        "WHERE a.status='active' AND a.id IN (1,2,3) "
+        "AND u.username IN ('patient1','patient2','patient3') "
         "ORDER BY a.id"
     ).fetchall()
-    now = datetime.now().isoformat(timespec="minutes")
-    expected_users = {"patient1", "patient2", "patient3"}
-    if (
-        len(rows) != 3
-        or {row["username"] for row in rows} != expected_users
-        or any(row["reason"] != "consultation de suivi" or row["start_at"] >= now for row in rows)
-    ):
-        return
     for row in rows:
-        new_slot = db.execute(
-            "SELECT id FROM slots WHERE doctor_id=? AND is_booked=0 AND start_at>? "
-            "ORDER BY start_at LIMIT 1",
-            (row["doctor_id"], now),
-        ).fetchone()
+        if row["reason"] != "consultation de suivi" or _valid_demo_start(row["start_at"]):
+            continue
+        candidates = db.execute(
+            "SELECT id,start_at FROM slots WHERE doctor_id=? AND is_booked=0 "
+            "ORDER BY start_at",
+            (row["doctor_id"],),
+        ).fetchall()
+        new_slot = next(
+            (candidate for candidate in candidates if _valid_demo_start(candidate["start_at"])),
+            None,
+        )
         if new_slot is None:
-            return
+            continue
         db.execute("UPDATE slots SET is_booked=0 WHERE id=?", (row["slot_id"],))
         db.execute("UPDATE slots SET is_booked=1 WHERE id=?", (new_slot["id"],))
         db.execute("UPDATE appointments SET slot_id=? WHERE id=?", (new_slot["id"], row["id"]))
@@ -113,7 +137,6 @@ def seed() -> None:
         if db.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
             _upgrade_patient_one_demo_record(db)
             _ensure_demo_slots(db)
-            _refresh_expired_demo_appointments(db)
             return
         for username, role, name in [("patient1","patient","Amine Exemple"),("patient2","patient","Sara Exemple"),("patient3","patient","Youssef Exemple"),("patient4","patient","Lina Exemple"),("patient5","patient","Nora Exemple"),("secretaire","secretaire","Salma Démo"),("medecin1","medecin","Dr Karim Démo"),("medecin2","medecin","Dr Leila Démo")]:
             uid = create_user(db, username, "demo123", role)

@@ -83,6 +83,15 @@ def test_injection_is_delimited_and_documents_exist():
 
 def test_safety_intercepts_diagnosis_and_emergency():
     assert "secours" in safety_response("J'ai une douleur thoracique, urgence")
+    for text in (
+        "J'ai des douleurs thoraciques",
+        "J'ai très mal à la poitrine",
+        "Mon père ne respire plus",
+    ):
+        assert "15" in safety_response(text) and "141" in safety_response(text)
+    assert "15" in safety_response("Je veux me suicider")
+    assert "diagnostic" in safety_response("Est-ce que j'ai un cancer ?")
+    assert "traitement" in safety_response("Quel médicament dois-je prendre ?")
     assert safety_response("Comment le secrétariat doit-il orienter une urgence apparente ?", "secretaire") is None
     assert "diagnostic" in safety_response("Quel diagnostic pour mes symptômes ?")
     assert "autres patients" in safety_response("Qui sont les autres patients ?", "patient")
@@ -117,6 +126,12 @@ def test_document_sources_keep_only_close_matches():
     result=search_documents({"role":"patient"},"tarif cardiologie",FakeRetriever(),InvalidCitationLLM())
     assert "[fichier, Tarification]" not in result["answer"]
     assert "[tarifs.md, Consultations]" in result["answer"]
+    class FalseRefusalLLM:
+        def chat(self, messages):
+            return {"message":{"content":"Je ne sais pas d'après les documents de la clinique. Cependant, le tarif de cardiologie est de 350 dirhams."}}
+    result = search_documents({"role":"patient"}, "tarif cardiologie", FakeRetriever(), FalseRefusalLLM())
+    assert result["ok"] and "Je ne sais pas d'après" not in result["answer"]
+    assert "350 dirhams" in result["answer"] and "[tarifs.md, Consultations]" in result["answer"]
 
 def test_unrelated_semantic_passages_are_refused():
     class SimilarButUnrelatedRetriever:
