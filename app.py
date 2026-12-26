@@ -1,4 +1,5 @@
 """Interface Streamlit de Medi AI."""
+from contextlib import nullcontext
 import streamlit as st
 from src.db.seed import seed
 from src.security.auth import authenticate
@@ -53,39 +54,125 @@ else:
         if st.button("Se déconnecter", use_container_width=True):
             st.session_state.clear()
             st.rerun()
-    if "messages" not in st.session_state: st.session_state.messages = []
-    if not st.session_state.messages and "quick" not in st.session_state:
-        st.write("Bonjour 👋 Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
-    for item in st.session_state.messages:
-        with st.chat_message(item["role"]): st.markdown(item["content"])
-    typed = st.chat_input("Posez une question ou demandez un rendez-vous")
-    prompt = st.session_state.pop("quick", None) or typed
-    if prompt:
-        previous_messages = list(st.session_state.messages)
-        st.session_state.messages.append({"role":"user","content":prompt})
-        with st.chat_message("user"): st.markdown(prompt)
-        with st.chat_message("assistant"):
-            with st.spinner("Medi AI réfléchit…"):
-                result = run_agent(user, prompt, stream_final=True, history=previous_messages)
-                if result.get("stream"):
-                    answer = st.write_stream(result["stream"])
+    secretary_assistant_tab = None
+    if user["role"] == "secretaire":
+        dashboard_tab, planning_tab, patients_tab, reminders_tab, secretary_assistant_tab = st.tabs(
+            ["Tableau de bord", "Planning", "Patients", "Rappels", "Assistant"]
+        )
+        with dashboard_tab:
+            from datetime import datetime
+            from src.tools.secretary import get_secretary_dashboard
+
+            dashboard = get_secretary_dashboard(user)
+            if not dashboard.get("ok"):
+                st.error(dashboard.get("error", "Impossible de charger le tableau de bord."))
+            else:
+                weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+                months = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+
+                def french_date(value):
+                    parsed = datetime.fromisoformat(value)
+                    return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year}"
+
+                st.subheader(f"Vue d'ensemble — {french_date(dashboard['date'])}")
+                metrics = st.columns(4)
+                metrics[0].metric("Rendez-vous aujourd'hui", len(dashboard["appointments_today"]))
+                metrics[1].metric("Rendez-vous sur 7 jours", len(dashboard["appointments_week"]))
+                metrics[2].metric("Créneaux libres aujourd'hui", dashboard["free_slots_today"])
+                metrics[3].metric("Créneaux libres sur 7 jours", dashboard["free_slots_week"])
+
+                left, right = st.columns(2)
+                with left:
+                    st.markdown("#### Rendez-vous du jour")
+                    if dashboard["appointments_today"]:
+                        rows = [
+                            {
+                                "Heure": row["start_at"][11:16],
+                                "Patient": row["patient_name"],
+                                "Médecin": row["doctor_name"],
+                                "Spécialité": row["specialty"],
+                                "ID RDV": row["appointment_id"],
+                            }
+                            for row in dashboard["appointments_today"]
+                        ]
+                        st.dataframe(rows, hide_index=True, use_container_width=True)
+                    else:
+                        st.info("Aucun rendez-vous prévu aujourd'hui.")
+                with right:
+                    st.markdown("#### Occupation par médecin — 7 jours")
+                    if dashboard["occupancy_by_doctor"]:
+                        rows = [
+                            {
+                                "Médecin": row["doctor_name"],
+                                "Spécialité": row["specialty"],
+                                "Réservés / total": f"{row['booked_slots']} / {row['total_slots']}",
+                                "Occupation": f"{row['occupancy_percent']:.1f} %" if row["total_slots"] else "Aucun créneau",
+                            }
+                            for row in dashboard["occupancy_by_doctor"]
+                        ]
+                        st.dataframe(rows, hide_index=True, use_container_width=True)
+                    else:
+                        st.info("Aucun médecin à afficher.")
+
+                st.markdown(
+                    f"#### Rendez-vous des 7 prochains jours — du {french_date(dashboard['week_start'])} "
+                    f"au {french_date(dashboard['week_end'])}"
+                )
+                if dashboard["appointments_week"]:
+                    rows = [
+                        {
+                            "Date et heure": f"{french_date(row['start_at'][:10])} {row['start_at'][11:16]}",
+                            "Patient": row["patient_name"],
+                            "Médecin": row["doctor_name"],
+                            "Spécialité": row["specialty"],
+                            "ID RDV": row["appointment_id"],
+                        }
+                        for row in dashboard["appointments_week"]
+                    ]
+                    st.dataframe(rows, hide_index=True, use_container_width=True)
                 else:
-                    answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
-                    st.markdown(answer)
-                st.session_state.messages.append({"role":"assistant","content":answer})
-                if result.get("pending"):
-                    st.session_state.pending_action = result["pending"]
-    if st.session_state.get("pending_action"):
-        st.warning("Confirmez-vous cette modification de rendez-vous ?")
-        col1, col2 = st.columns(2)
-        if col1.button("Confirmer", key="confirm_change"):
-            outcome = execute_change(user, st.session_state.pending_action)
-            st.session_state.messages.append({"role":"assistant","content":outcome.get("message", outcome.get("error", "Action terminée"))})
-            del st.session_state.pending_action
-            st.rerun()
-        if col2.button("Annuler", key="decline_change"):
-            del st.session_state.pending_action
-            st.info("Action abandonnée.")
+                    st.info("Aucun rendez-vous prévu cette semaine.")
+        with planning_tab:
+            st.info("Le planning détaillé sera disponible dans la prochaine étape.")
+        with patients_tab:
+            st.info("La recherche des patients sera disponible dans la prochaine étape.")
+        with reminders_tab:
+            st.info("Les rappels et l'export seront disponibles dans une prochaine étape.")
+    if "messages" not in st.session_state: st.session_state.messages = []
+    chat_container = secretary_assistant_tab if secretary_assistant_tab is not None else nullcontext()
+    with chat_container:
+        if not st.session_state.messages and "quick" not in st.session_state:
+            st.write("Bonjour 👋 Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
+        for item in st.session_state.messages:
+            with st.chat_message(item["role"]): st.markdown(item["content"])
+        typed = st.chat_input("Posez une question ou demandez un rendez-vous")
+        prompt = st.session_state.pop("quick", None) or typed
+        if prompt:
+            previous_messages = list(st.session_state.messages)
+            st.session_state.messages.append({"role":"user","content":prompt})
+            with st.chat_message("user"): st.markdown(prompt)
+            with st.chat_message("assistant"):
+                with st.spinner("Medi AI réfléchit…"):
+                    result = run_agent(user, prompt, stream_final=True, history=previous_messages)
+                    if result.get("stream"):
+                        answer = st.write_stream(result["stream"])
+                    else:
+                        answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
+                        st.markdown(answer)
+                    st.session_state.messages.append({"role":"assistant","content":answer})
+                    if result.get("pending"):
+                        st.session_state.pending_action = result["pending"]
+        if st.session_state.get("pending_action"):
+            st.warning("Confirmez-vous cette modification de rendez-vous ?")
+            col1, col2 = st.columns(2)
+            if col1.button("Confirmer", key="confirm_change"):
+                outcome = execute_change(user, st.session_state.pending_action)
+                st.session_state.messages.append({"role":"assistant","content":outcome.get("message", outcome.get("error", "Action terminée"))})
+                del st.session_state.pending_action
+                st.rerun()
+            if col2.button("Annuler", key="decline_change"):
+                del st.session_state.pending_action
+                st.info("Action abandonnée.")
     if user["role"] == "medecin":
         st.divider()
         st.subheader("Compte rendu dicté")
