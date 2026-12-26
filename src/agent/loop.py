@@ -11,7 +11,7 @@ from src.llm.client import LLMClient
 from src.security.permissions import allowed_tools
 from src.security.injection import wrap_untrusted
 from src.security.safety import safety_response
-from src.obs.tracing import start_run, log_tool
+from src.obs.tracing import start_run, log_tool, log_request
 
 FRENCH_MONTHS = (
     "janvier", "février", "mars", "avril", "mai", "juin",
@@ -122,7 +122,7 @@ def _ecg_document_sections(names: tuple[str, ...]) -> dict[str, str] | None:
         return None
     return result
 
-def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
+def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
     """Exécute une conversation courte et retourne éventuelles confirmations."""
     safety = safety_response(text, user.get("role"))
     if safety:
@@ -272,8 +272,7 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
                     except Exception:
                         payload={"ok":False,"error":"L'outil n'a pas pu traiter la demande"}
                 elapsed=(time.perf_counter()-tool_start)*1000
-                with start_run("agent-tool-call"):
-                    log_tool(name, int(user["id"]), bool(payload.get("ok")), elapsed)
+                log_tool(name, int(user["id"]), bool(payload.get("ok")), elapsed)
                 messages.append({"role":"tool","tool_name":name,"content":wrap_untrusted("resultat_outil",json.dumps(payload,ensure_ascii=False))})
                 if not payload.get("ok"):
                     return _finish(payload.get("error", "L'outil a échoué."), stream_final)
@@ -301,3 +300,24 @@ def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final:
         except (KeyError, TypeError, AttributeError) as exc:
             return {"ok":False,"error":f"Réponse LLM invalide : {type(exc).__name__}"}
     return {"ok":False,"error":"Limite de cinq appels d'outils atteinte"}
+
+
+def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
+    """Trace chaque requête puis exécute la boucle de l'agent."""
+    started = time.perf_counter()
+    with start_run("agent-request"):
+        result = None
+        try:
+            result = _run_agent_impl(user, text, llm=llm, stream_final=stream_final, history=history)
+            return result
+        finally:
+            answer = result.get("answer", "") if result else ""
+            response_type = "stream" if result and result.get("stream") else "pending" if result and result.get("pending") else "answer" if answer else "error"
+            log_request(
+                str(user.get("role", "unknown")),
+                len(text),
+                len(answer),
+                bool(result and result.get("ok")),
+                (time.perf_counter() - started) * 1000,
+                response_type,
+            )

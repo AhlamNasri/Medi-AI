@@ -88,3 +88,24 @@ def test_unreadable_audio_returns_readable_error(monkeypatch):
     monkeypatch.setattr(audio_transcription, "WhisperModel", BrokenWhisper)
     with pytest.raises(ValueError, match="illisible ou ne peut pas être transcrit"):
         audio_transcription.transcribe(b"audio bytes")
+
+
+def test_whisper_model_is_loaded_once(monkeypatch):
+    calls = []
+
+    class Segment:
+        text = "transcription"
+
+    class FakeWhisper:
+        def __init__(self, *args, **kwargs):
+            calls.append(True)
+
+        def transcribe(self, path, language):
+            return [Segment()], None
+
+    monkeypatch.setattr(audio_transcription, "WhisperModel", FakeWhisper)
+    audio_transcription.load_whisper_model.cache_clear()
+    assert audio_transcription.transcribe(b"first") == "transcription"
+    assert audio_transcription.transcribe(b"second") == "transcription"
+    assert len(calls) == 1
+    audio_transcription.load_whisper_model.cache_clear()

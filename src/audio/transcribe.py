@@ -1,7 +1,13 @@
 """Transcription locale faster-whisper, CPU int8."""
 import os
 import tempfile
+from functools import lru_cache
 from faster_whisper import WhisperModel
+
+@lru_cache(maxsize=4)
+def load_whisper_model(model_name: str = "small", model_class=WhisperModel):
+    """Charge et réutilise une instance faster-whisper."""
+    return model_class(model_name, device="cpu", compute_type="int8")
 
 def transcribe(data: bytes, model_name: str = "small") -> str:
     """Transcrit un fichier audio puis supprime son fichier temporaire."""
@@ -12,7 +18,7 @@ def transcribe(data: bytes, model_name: str = "small") -> str:
         with tempfile.NamedTemporaryFile(suffix=".audio", delete=False) as temp:
             path = temp.name
             temp.write(data)
-        model = WhisperModel(model_name, device="cpu", compute_type="int8")
+        model = load_whisper_model(model_name, WhisperModel)
         segments, _ = model.transcribe(path, language="fr")
         transcript = " ".join(segment.text.strip() for segment in segments).strip()
         if not transcript:
