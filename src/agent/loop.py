@@ -3,6 +3,8 @@ import json
 import re
 import sqlite3
 import time
+import unicodedata
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from src.agent.registry import FUNCTIONS, tools_for
@@ -30,6 +32,208 @@ EXPLICIT_APPOINTMENT_ID = re.compile(
     r"(?:(?:numéro|n[°o]|id|#)\s*)?(\d+)(?!\s*(?:er|ère|re)\b)",
     re.I,
 )
+
+
+def _normalize_intent_text(text: str) -> str:
+    """Normalise accents et variantes courantes du français et de la darija."""
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    aliases = {
+        "bghit": "je veux", "bghina": "je veux", "ve": "veux", "nhar": "jour",
+        "ltnin": "lundi", "tlata": "mardi", "larbaa": "mercredi", "lkhmis": "jeudi",
+        "jma3a": "vendredi", "sebt": "samedi", "l7ed": "dimanche", "ghdda": "demain",
+        "ghda": "demain", "sba7": "matin", "l3chiya": "apres midi",
+        "nbdl": "deplacer", "horraire": "horaire", "horraires": "horaires",
+    }
+    for source, target in aliases.items():
+        normalized = re.sub(rf"\b{re.escape(source)}\b", target, normalized)
+    return normalized
+
+
+def _availability_filters_from_text(text: str, today: date | None = None) -> dict:
+    """Construit les filtres de disponibilité à partir des mots de l'utilisateur."""
+    current_day = today or date.today()
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    filters: dict = {}
+    if re.search(r"\b(?:cardiolog(?:ue|ues|ie|ies)|cardiology|cardiologist)\b", plain):
+        filters["specialty"] = "cardiologie"
+    elif re.search(r"\b(?:generaliste|generalistes|medecine generale|medecin generaliste)\b", plain):
+        filters["specialty"] = "médecine générale"
+    requested_date = None
+    requested_range = None
+    iso_date = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
+    if iso_date:
+        try:
+            requested_date = date.fromisoformat(iso_date.group(1))
+        except ValueError:
+            requested_date = iso_date.group(1)
+    if requested_date is None:
+        numeric = re.search(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](20\d{2})\b", text)
+        if numeric:
+            day, month, year = (int(value) for value in numeric.groups())
+            try:
+                requested_date = date(year, month, day)
+            except ValueError:
+                requested_date = f"{year:04d}-{month:02d}-{day:02d}"
+        elif re.search(r"\bsemaine prochaine\b", plain):
+            monday = current_day + timedelta(days=7 - current_day.weekday())
+            requested_range = (monday, monday + timedelta(days=6))
+        elif re.search(r"\bapres demain\b", plain):
+            requested_date = current_day + timedelta(days=2)
+        elif re.search(r"\bdemain\b", plain):
+            requested_date = current_day + timedelta(days=1)
+        elif re.search(r"\baujourd hui\b", plain):
+            requested_date = current_day
+        else:
+            weekdays = {name: index for index, name in enumerate(("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"))}
+            match = re.search(r"\b(lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\b", plain)
+            if match:
+                delta = (weekdays[match.group(1)] - current_day.weekday()) % 7 or 7
+                requested_date = current_day + timedelta(days=delta)
+    if requested_date is not None:
+        value = requested_date.isoformat() if isinstance(requested_date, date) else requested_date
+        filters.update(date_from=value, date_to=value)
+    elif requested_range is not None:
+        filters.update(date_from=requested_range[0].isoformat(), date_to=requested_range[1].isoformat())
+    doctor = re.search(r"\b(?:medecin|docteur)\s+(?:(?:numero|id|n)\s*)?(\d+)\b", plain)
+    if doctor:
+        filters["doctor_id"] = int(doctor.group(1))
+    return filters
+
+
+def _is_explicit_slot_booking(text: str) -> bool:
+    """Repère une réservation avec identifiant de créneau explicite."""
+    normalized = _normalize_intent_text(text)
+    return bool(
+        re.search(r"\b(?:reserv\w*|prend\w*|book\w*)\b", normalized)
+        and re.search(r"\b(?:creneau|slot)\s*(?:(?:numero|id|n)\s*)?\d+\b", normalized)
+    )
+
+
+def _is_availability_request(text: str) -> bool:
+    """Repère les demandes directes de créneaux, sans router les questions de procédure."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    if re.match(r"^(?:comment|pourquoi|que faire pour)\b", plain) or _is_explicit_slot_booking(text):
+        return False
+    if re.search(r"\b(?:disponibilit\w*|creneaux?.{0,60}\b(?:libres?|disponibles?))\b", plain):
+        return True
+    provider = re.search(r"\b(?:cardiolog\w*|generalist\w*|medecin\w*|docteur\w*|specialist\w*)\b", plain)
+    temporal = re.search(r"\b(?:demain|apres demain|aujourd hui|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|semaine prochaine|20\d{2} \d{2} \d{2}|\d{1,2} \d{1,2} 20\d{2}|matin|apres midi)\b", plain)
+    request = re.search(r"\b(?:je cherche|il me faut|j ai besoin|je veux|je voudrais|je souhaite|j aimerais|trouve moi|trouvez moi)\b", plain)
+    slot_question = re.search(r"\b(?:quel|quels|quelle|quelles)\b.*\bcreneaux?\b", plain)
+    provider_topic = bool(provider and re.match(r"^(?:cardiolog\w*|generalist\w*|medecine generale|medecin\w*|docteur\w*|specialist\w*)\b", plain))
+    return bool(provider and temporal and (request or slot_question or provider_topic))
+
+
+def _format_date(value: str) -> str:
+    """Formate une date ISO en français sans dépendre de la locale système."""
+    try:
+        parsed = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return str(value)
+    months = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre")
+    return f"{parsed.day} {months[parsed.month - 1]} {parsed.year}"
+
+
+def _format_availability(items: list[dict], filters: dict, daypart: str | None = None) -> str:
+    """Présente les créneaux et les filtres réellement appliqués."""
+    scope = []
+    if filters.get("specialty"):
+        scope.append(filters["specialty"])
+    start, end = filters.get("date_from"), filters.get("date_to")
+    if start and end:
+        scope.append(f"le {_format_date(start)}" if start == end else f"du {_format_date(start)} au {_format_date(end)}")
+    if filters.get("doctor_id") is not None:
+        scope.append(f"médecin n° {filters['doctor_id']}")
+    if daypart == "morning":
+        scope.append("le matin")
+    elif daypart == "afternoon":
+        scope.append("l'après-midi")
+    qualifier = f" pour {' '.join(scope)}" if scope else ""
+    if not items:
+        return f"Aucun créneau libre trouvé{qualifier}."
+    lines = "\n".join(f"- {item['start_at']} — {item['full_name']} ({item['specialty']}, créneau {item['id']})" for item in items)
+    return f"Créneaux libres{qualifier} :\n{lines}"
+
+
+def _last_availability_context(history: list[dict] | None) -> tuple[str, str] | None:
+    """Retrouve la dernière liste de disponibilités affichée et sa question."""
+    messages = history or []
+    for index in range(len(messages) - 1, -1, -1):
+        item = messages[index]
+        answer = item.get("content", "")
+        if item.get("role") != "assistant" or not re.match(r"\s*(?:Créneaux libres|Aucun créneau libre trouvé)", answer, re.I):
+            continue
+        question = next((previous.get("content", "") for previous in reversed(messages[:index]) if previous.get("role") == "user"), "")
+        if question:
+            return question, answer
+    return None
+
+
+def _daypart_from_text(text: str) -> str | None:
+    """Reconnaît le matin et l'après-midi."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    if re.search(r"\bmatin\b", plain):
+        return "morning"
+    if re.search(r"\bapres midi\b", plain):
+        return "afternoon"
+    return None
+
+
+def _is_daypart_followup(text: str) -> bool:
+    """Vérifie qu'un message court affine la période précédente."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    return bool(re.fullmatch(r"(?:et )?(?:le |l )?(?:matin|apres midi)", plain))
+
+
+def _filter_availability_daypart(items: list[dict], daypart: str) -> list[dict]:
+    """Filtre les créneaux affichés selon l'heure de la journée."""
+    filtered = []
+    for item in items:
+        try:
+            hour = datetime.fromisoformat(item["start_at"].replace("Z", "+00:00")).hour
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (daypart == "morning" and hour < 12) or (daypart == "afternoon" and hour >= 12):
+            filtered.append(item)
+    return filtered
+
+
+def _displayed_availability_slots(answer: str) -> list[dict]:
+    """Extrait uniquement les créneaux que l'utilisateur a vus."""
+    slots = []
+    for line in answer.splitlines():
+        slot = re.search(r"\bcréneau\s+(\d+)\b", line, re.I)
+        moment = re.search(r"\b(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2})", line)
+        if slot:
+            slots.append({"slot_id": int(slot.group(1)), "start_at": moment.group(1) if moment else None})
+    return slots
+
+
+def _selection_index(text: str) -> int | None:
+    """Retourne le rang du créneau demandé dans une liste précédente."""
+    plain = _normalize_intent_text(text)
+    if not re.search(r"\b(?:prend\w*|reserv\w*|book\w*)\b", plain):
+        return None
+    ordinals = ((0, r"\b(?:premier|premiere|1er|1re|1ere)\b"), (1, r"\b(?:deuxieme|second|seconde|2e|2eme)\b"), (2, r"\b(?:troisieme|3e|3eme)\b"), (3, r"\b(?:quatrieme|4e|4eme)\b"), (4, r"\b(?:cinquieme|5e|5eme)\b"))
+    return next((index for index, pattern in ordinals if re.search(pattern, plain)), None)
+
+
+def _explicit_booking_reason(text: str, history: list[dict] | None = None) -> str | None:
+    """Retourne un motif fourni par l'utilisateur, jamais par le modèle."""
+    pattern = re.compile(r"\b(?:pour|motif(?:\s+de)?|raison(?:\s+de)?)\s*:?\s*(?:(?:un|une|le|la|les|des|du|de\s+la)\s+|d['’])?(?P<reason>[^.!?;\n]+)", re.I)
+    candidates = [text, *(item.get("content", "") for item in reversed(history or []) if item.get("role") == "user")]
+    for candidate in candidates:
+        match = pattern.search(candidate)
+        if not match:
+            continue
+        reason = match.group("reason").strip(" ,:;-")
+        normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(reason)).strip()
+        if normalized and not re.fullmatch(r"(?:rendez vous|rdv|cardiologie|cardiologue|generaliste|medecin|demain|aujourd hui|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)", normalized):
+            return reason
+    if history and re.search(r"\bmotif\b", next((item.get("content", "") for item in reversed(history) if item.get("role") == "assistant"), ""), re.I) and text.strip():
+        return text.strip()
+    return None
 
 
 def _audit_denied_record_request(user: dict, text: str) -> None:
@@ -65,6 +269,12 @@ def _call_tool(
             return {"ok": False, "error": "Les arguments de l'outil ne sont pas un JSON valide."}
     if not isinstance(arguments, dict):
         return {"ok": False, "error": "Les arguments de l'outil doivent être un objet."}
+
+    if name == "book_appointment":
+        reason = _explicit_booking_reason(current_text)
+        if reason is None:
+            return {"ok": False, "error": "Quel motif souhaitez-vous indiquer pour ce rendez-vous ?"}
+        arguments["reason"] = reason
 
     if name in {"cancel_appointment", "reschedule_appointment"}:
         explicit_id = EXPLICIT_APPOINTMENT_ID.search(current_text)
@@ -127,6 +337,52 @@ def _run_agent(
         safety = classify_safety(text, llm)
         if safety:
             return {"ok": True, "answer": safety}
+
+    context = _last_availability_context(history)
+    selection = _selection_index(text)
+    if context and selection is not None:
+        _, previous_answer = context
+        slots = _displayed_availability_slots(previous_answer)
+        if selection >= len(slots):
+            return {"ok": True, "answer": "La liste précédente ne contient pas ce créneau. Lequel souhaitez-vous choisir ?"}
+        selected = slots[selection]
+        reason = _explicit_booking_reason(text, history)
+        details = f"créneau n° {selected['slot_id']}"
+        if selected.get("start_at"):
+            try:
+                moment = datetime.fromisoformat(selected["start_at"])
+                details += f", le {moment.day} {('janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre')[moment.month - 1]} {moment.year} à {moment:%H h %M}"
+            except ValueError:
+                pass
+        if reason is None:
+            return {"ok": True, "answer": f"Le créneau affiché est le {details}. Quel motif souhaitez-vous indiquer pour ce rendez-vous ?"}
+        if "book_appointment" not in allowed_tools(user.get("role", "")):
+            return {"ok": True, "answer": "La réservation n'est pas autorisée pour votre rôle."}
+        payload = _call_tool(user, "book_appointment", {"slot_id": selected["slot_id"], "reason": reason}, text)
+        if payload.get("ok"):
+            return {"ok": True, "answer": f"Rendez-vous réservé (ID {payload['appointment_id']})."}
+        return {"ok": True, "answer": payload.get("error", "La réservation a échoué.")}
+
+    if _is_daypart_followup(text) and context:
+        query = context[0]
+        daypart = _daypart_from_text(text)
+        filters = _availability_filters_from_text(query)
+        payload = FUNCTIONS["list_availability"](user, **filters)
+        if not payload.get("ok"):
+            return {"ok": False, "error": payload.get("error", "La recherche de créneaux a échoué.")}
+        items = _filter_availability_daypart(payload.get("items", []), daypart or "morning")
+        return {"ok": True, "answer": _format_availability(items, filters, daypart)}
+
+    if _is_availability_request(text):
+        filters = _availability_filters_from_text(text)
+        payload = FUNCTIONS["list_availability"](user, **filters)
+        if not payload.get("ok"):
+            return {"ok": False, "error": payload.get("error", "La recherche de créneaux a échoué.")}
+        daypart = _daypart_from_text(text)
+        items = payload.get("items", [])
+        if daypart:
+            items = _filter_availability_daypart(items, daypart)
+        return {"ok": True, "answer": _format_availability(items, filters, daypart)}
 
     messages = [
         {
@@ -195,6 +451,8 @@ def _run_agent(
                 document_search_attempted = True
             elapsed_ms = (time.perf_counter() - tool_start) * 1000
             log_tool(name or "unknown", int(user.get("id", 0)), bool(payload.get("ok")), elapsed_ms)
+            if name == "book_appointment" and not payload.get("ok") and "motif" in payload.get("error", "").casefold():
+                return {"ok": True, "answer": payload["error"]}
             if payload.get("pending"):
                 return {"ok": True, "pending": payload["pending"]}
             messages.append(

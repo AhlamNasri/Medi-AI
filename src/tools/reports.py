@@ -58,6 +58,11 @@ def _save_report(
             {"motif": args.motif, "examens": args.examens, "suivi": args.suivi}
         )
     except ValidationError as exc:
+        try:
+            target = int(patient_id)
+        except (TypeError, ValueError):
+            target = 0
+        _audit(user, target, False)
         return {"ok": False, "error": f"Compte rendu invalide : {exc}"}
 
     try:

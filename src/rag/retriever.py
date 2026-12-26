@@ -5,8 +5,9 @@ import unicodedata
 import faiss
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
-from src.config import EMBEDDING_MODEL, RAG_SCORE_THRESHOLD
+from src.config import RAG_SCORE_THRESHOLD
 from src.rag.index import INDEX_DIR
+from src.rag.models import load_embedding_model
 
 class Retriever:
     """Recherche top-k avec filtrage d'accès avant retour."""
@@ -19,7 +20,7 @@ class Retriever:
         ]
         self.bm25 = BM25Okapi(corpus) if corpus else None
         try:
-            self.model = SentenceTransformer(EMBEDDING_MODEL, local_files_only=True)
+            self.model = load_embedding_model(local_files_only=True, model_class=SentenceTransformer)
         except Exception:
             # Le mode lexical permet de rester utilisable si le modèle n'est pas téléchargé.
             self.model = None

@@ -50,3 +50,21 @@ def log_tool(name: str, user_id: int, ok: bool, elapsed_ms: float) -> None:
     """Trace un appel métier par type, identifiant et durée seulement."""
     log_event("tool_" + name, ok, elapsed_ms)
     _safe_log(lambda: mlflow.set_tag("user_id", str(user_id)))
+
+
+def log_request(
+    role: str,
+    input_chars: int,
+    output_chars: int,
+    ok: bool,
+    elapsed_ms: float,
+    response_type: str,
+) -> None:
+    """Trace une requête sans enregistrer son texte ni les données patient."""
+    _safe_log(lambda: mlflow.set_tag("role", role))
+    _safe_log(lambda: mlflow.set_tag("response_type", response_type))
+    log_event(
+        "request", ok, elapsed_ms,
+        input_chars=input_chars,
+        output_chars=output_chars,
+    )

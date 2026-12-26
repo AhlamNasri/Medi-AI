@@ -4,6 +4,7 @@ from src.security.injection import wrap_untrusted
 from src.llm.client import LLMClient
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import re
+import unicodedata
 from time import perf_counter
 from src.obs.tracing import log_event
 
@@ -27,6 +28,78 @@ ROLE_INSTRUCTIONS = {
     ),
 }
 
+STOP_WORDS = {
+    "quel", "quelle", "quels", "quelles", "comment", "pourquoi", "est", "sont",
+    "les", "des", "une", "un", "dans", "pour", "avec", "sur", "par", "que",
+    "qui", "aux", "au", "du", "de", "la", "le", "et", "se", "en", "je",
+    "vous", "il", "elle", "preparer", "preparation", "document", "documents",
+    "clinique", "information", "informations", "examen", "examens",
+}
+QUERY_ALIASES = {
+    "koi": "quoi", "kwa": "quoi", "horraire": "horaire", "horraires": "horaires",
+    "ch7al": "combien", "chhal": "combien", "taman": "prix", "tmann": "prix",
+    "bghit": "veux", "nhar": "jour", "ltnin": "lundi", "ghdda": "demain",
+}
+
+
+def _tokens(text: str) -> set[str]:
+    """Normalise les mots pour un recoupement lexical simple."""
+    plain = "".join(
+        char for char in unicodedata.normalize("NFKD", text.casefold())
+        if not unicodedata.combining(char)
+    )
+    return {
+        word for word in re.findall(r"[a-z0-9]+", plain)
+        if len(word) >= 3 and word not in STOP_WORDS
+    }
+
+
+def _overlap(query: str, text: str) -> int:
+    """Compte les racines lexicales partagées avec un passage."""
+    query_terms = _tokens(query)
+    roots = {term[:5] if len(term) >= 6 else term for term in _tokens(text)}
+    return sum((term[:5] if len(term) >= 6 else term) in roots for term in query_terms)
+
+
+def _normalize_query(query: str) -> str:
+    """Ajoute des variantes lexicales courantes à la requête RAG."""
+    normalized = query
+    for source, target in QUERY_ALIASES.items():
+        normalized = re.sub(rf"\b{re.escape(source)}\b", target, normalized, flags=re.IGNORECASE)
+    terms = {word.casefold() for word in re.findall(r"[\wÀ-ÿ]+", normalized)}
+    additions: list[str] = []
+    if terms.intersection({"payer", "paie", "paiement", "règlement", "reglement", "carte", "espèces", "especes", "cash"}):
+        additions.extend(["paiement", "règlement", "carte", "espèces", "accueil"])
+    if terms.intersection({"première", "premiere", "premier", "visite", "apporter", "apportez"}):
+        additions.extend(["première visite", "documents à apporter", "pièce d'identité", "carte d'assurance"])
+    if terms.intersection({"combien", "prix", "tarif", "coût", "cout", "taman", "ch7al"}):
+        additions.extend(["tarif", "coût", "consultation"])
+    if terms.intersection({"assurance", "couverture", "acceptée", "acceptee", "remboursée", "remboursee"}):
+        additions.extend(["assurance", "carte", "couverture", "prise en charge"])
+    if additions:
+        normalized = f"{normalized} {' '.join(dict.fromkeys(additions))}"
+    return normalized[:1000]
+
+
+def _answer_is_grounded(answer: str, passages: list[dict]) -> bool:
+    """Vérifie que les mots factuels de la réponse figurent dans les extraits."""
+    cleaned = re.sub(r"\[[^\[\]]+,\s*[^\[\]]+\]", " ", answer)
+    evidence = " ".join(f"{item['file']} {item['section']} {item['text']}" for item in passages)
+    roots = {term[:5] if len(term) >= 6 else term for term in _tokens(evidence)}
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+|\n+", cleaned) if part.strip()]
+    for sentence in sentences:
+        terms = _tokens(sentence)
+        if terms and sum((term[:5] if len(term) >= 6 else term) in roots for term in terms) / len(terms) < 0.9:
+            return False
+    return bool(sentences)
+
+
+def _answer_from_passages(passages: list[dict]) -> str:
+    """Retourne les extraits cités si la réponse générée n'est pas étayée."""
+    return "\n\n".join(
+        f"[{item['file']}, {item['section']}] {item['text'].strip()}" for item in passages
+    )
+
 def search_documents(user: dict, query: str, retriever: Retriever | None = None, llm: LLMClient | None = None) -> dict:
     """Répond avec les seuls passages accessibles et des citations vérifiées."""
     try:
@@ -42,13 +115,27 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
         }
     retrieval_started = perf_counter()
     try:
-        passages = retriever.search(query, user["role"], 5)
+        search_query = _normalize_query(query)
+        passages = retriever.search(search_query, user["role"], 5)
     except Exception:
         log_event("rag_retrieval", False, (perf_counter() - retrieval_started) * 1000)
         return {"ok": False, "error": "La recherche documentaire est temporairement indisponible."}
     log_event("rag_retrieval", True, (perf_counter() - retrieval_started) * 1000, passages=len(passages))
     if not passages:
         return {"ok": True, "answer": "Je ne sais pas d'après les documents de la clinique.", "sources": []}
+    passages = [
+        item for item in passages
+        if _overlap(search_query, f"{item['file']} {item['section']} {item['text']}") > 0
+    ]
+    if not passages:
+        return {"ok": True, "answer": "Je ne sais pas d'après les documents de la clinique.", "sources": []}
+    passages.sort(
+        key=lambda item: (
+            _overlap(search_query, f"{item['file']} {item['section']} {item['text']}"),
+            item["score"],
+        ),
+        reverse=True,
+    )
     passages.sort(key=lambda item: item["score"], reverse=True)
     best_score = passages[0]["score"]
     passages = [item for item in passages if item["score"] >= best_score - 0.12]
@@ -80,6 +167,8 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
     answer = result["message"].get("content", "")
     if not answer.strip():
         return {"ok": False, "error": "Le modèle n'a pas fourni de réponse documentaire."}
+    if not _answer_is_grounded(answer, passages):
+        answer = _answer_from_passages(passages)
     sources = list(dict.fromkeys(f"[{p['file']}, {p['section']}]" for p in passages))
     refusal = re.match(
         r"^\s*Je ne sais pas d'après les documents de la clinique\.?\s*(?:Cependant,?\s*)?",
