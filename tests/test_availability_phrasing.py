@@ -106,3 +106,39 @@ def test_direct_daypart_filters_results_in_code(monkeypatch) -> None:
     assert "créneau 10" in result["answer"]
     assert "créneau 8" not in result["answer"]
     assert "l'après-midi" in result["answer"]
+
+
+def test_transliterated_darija_availability_is_resolved_by_code(monkeypatch) -> None:
+    _fix_today(monkeypatch)
+    model = WrongAvailabilityLLM()
+    received = []
+    monkeypatch.setitem(
+        agent_loop.FUNCTIONS,
+        "list_availability",
+        lambda user, **filters: (received.append(filters) or {"ok": True, "items": []}),
+    )
+    result = agent_loop.run_agent(
+        {"id": 1, "role": "patient"},
+        "bghit rendez-vous cardiologue nhar ltnin",
+        llm=model,
+    )
+    assert model.calls == 0
+    assert received == [{"specialty": "cardiologie", "date_from": "2026-12-28", "date_to": "2026-12-28"}]
+    assert "cardiologie" in result["answer"]
+    assert "28 décembre 2026" in result["answer"]
+
+
+def test_typo_in_provider_request_still_routes_to_availability(monkeypatch) -> None:
+    _fix_today(monkeypatch)
+    model = WrongAvailabilityLLM()
+    received = []
+    monkeypatch.setitem(
+        agent_loop.FUNCTIONS,
+        "list_availability",
+        lambda user, **filters: (received.append(filters) or {"ok": True, "items": []}),
+    )
+    agent_loop.run_agent(
+        {"id": 1, "role": "patient"}, "je ve un cardiologue lundi svp", llm=model
+    )
+    assert model.calls == 0
+    assert received == [{"specialty": "cardiologie", "date_from": "2026-12-28", "date_to": "2026-12-28"}]

@@ -18,6 +18,21 @@ FRENCH_MONTHS = (
     "juillet", "août", "septembre", "octobre", "novembre", "décembre",
 )
 
+def _normalize_intent_text(text: str) -> str:
+    """Normalise accents, fautes fréquentes et quelques mots translittérés."""
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    aliases = {
+        "bghit": "je veux", "bghina": "je veux", "ve": "veux", "nhar": "jour",
+        "ltnin": "lundi", "tlata": "mardi", "larbaa": "mercredi", "lkhmis": "jeudi",
+        "jma3a": "vendredi", "sebt": "samedi", "l7ed": "dimanche",
+        "ghdda": "demain", "ghda": "demain", "sba7": "matin", "l3chiya": "apres midi",
+        "nbdl": "deplacer", "horraire": "horaire", "horraires": "horaires",
+    }
+    for source, target in aliases.items():
+        normalized = re.sub(rf"\b{re.escape(source)}\b", target, normalized)
+    return normalized
+
 def _format_date(value: str) -> str:
     """Formate une date ISO en français, sans dépendre de la locale système."""
     try:
@@ -73,8 +88,7 @@ def _format_record_summary(patient_id: int, items: list[dict]) -> str:
 def _availability_filters_from_text(text: str, today: date | None = None) -> dict:
     """Construit les filtres de disponibilité uniquement depuis la demande."""
     current_day = today or date.today()
-    plain = unicodedata.normalize("NFKD", text.casefold())
-    plain = "".join(char for char in plain if not unicodedata.combining(char))
+    plain = _normalize_intent_text(text)
     plain = re.sub(r"[^a-z0-9]+", " ", plain).strip()
     filters: dict = {}
     if re.search(r"\b(?:cardiolog(?:ue|ues|ie|ies)|cardiology|cardiologist)\b", plain):
@@ -135,8 +149,7 @@ def _availability_filters_from_text(text: str, today: date | None = None) -> dic
 
 def _is_availability_request(text: str) -> bool:
     """Repère les demandes de disponibilités formulées en langage courant."""
-    normalized = unicodedata.normalize("NFKD", text.casefold())
-    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = _normalize_intent_text(text)
     normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
     if re.match(r"^(?:comment|pourquoi|que faire pour)\b", normalized) or _is_explicit_slot_booking(text):
         return False
@@ -154,9 +167,9 @@ def _is_availability_request(text: str) -> bool:
         normalized,
     )
     appointment_intent = re.search(
-        r"\b(?:je cherche|il me faut|j ai besoin|je veux voir|je veux consulter|"
-        r"je voudrais voir|je voudrais consulter|je souhaite voir|je souhaite consulter|"
-        r"j aimerais voir|j aimerais consulter|trouve moi|trouvez moi)\b",
+        r"\b(?:je cherche|il me faut|j ai besoin|je veux(?: voir| consulter)?|"
+        r"je voudrais(?: voir| consulter)?|je souhaite(?: voir| consulter)?|"
+        r"j aimerais(?: voir| consulter)?|trouve moi|trouvez moi)\b",
         normalized,
     )
     if provider and temporal and appointment_intent:
@@ -217,8 +230,7 @@ def _last_availability_context(history: list[dict] | None) -> tuple[str, str] | 
 
 def _daypart_from_text(text: str) -> str | None:
     """Reconnaît les périodes de la journée demandées."""
-    normalized = unicodedata.normalize("NFKD", text.casefold())
-    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = _normalize_intent_text(text)
     normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
     if re.search(r"\bmatin\b", normalized):
         return "morning"
@@ -312,8 +324,7 @@ def _finish(answer: str, stream_final: bool) -> dict:
 
 def _has_unrouted_action_intent(text: str) -> bool:
     """Repère les demandes d'action que les routes déterministes ne traitent pas."""
-    normalized = unicodedata.normalize("NFKD", text.casefold())
-    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = _normalize_intent_text(text)
     normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
     # Une question de procédure reste une question documentaire.
     if re.match(r"^(?:comment|pourquoi|que faire pour)\b", normalized):
@@ -334,8 +345,7 @@ def _has_unrouted_action_intent(text: str) -> bool:
 
 def _is_explicit_slot_booking(text: str) -> bool:
     """Repère une demande de réservation qui nomme un créneau."""
-    normalized = unicodedata.normalize("NFKD", text.casefold())
-    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = _normalize_intent_text(text)
     if re.match(r"\s*(?:comment|pourquoi|que faire pour)\b", normalized):
         return False
     booking_verb = re.search(r"\b(?:reserv\w*|prend\w*|book\w*)\b", normalized)

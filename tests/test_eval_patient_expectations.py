@@ -19,7 +19,8 @@ def test_tariff_cases_accept_only_existing_tariff_sources() -> None:
 def test_explicit_insurance_coverage_claim_is_rejected_by_the_expectation() -> None:
     checks = _case("DOC05")["checks"]
     assert "assurance acceptée" in checks["not_contains"]
-    assert "pas indiquée" in checks["contains_any"]
+    assert "carte d'assurance" in checks["contains_any"]
+    assert checks["source"] == "faq_documents.md"
 
 
 def test_precise_availability_date_uses_the_agent_display_format() -> None:
