@@ -4,6 +4,8 @@ from typing import Any
 def allowed_tools(role: str) -> set[str]:
     """Liste les outils visibles pour un rôle."""
     common = {"list_availability", "list_appointments", "book_appointment", "reschedule_appointment", "cancel_appointment", "search_documents"}
+    if role == "secretaire":
+        return common | {"search_patients"}
     return common | ({"summarize_record"} if role == "medecin" else set())
 
 def is_patient(user: dict[str, Any]) -> bool:

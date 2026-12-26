@@ -1,8 +1,16 @@
 """Outils réservés au secrétariat médical."""
 from datetime import datetime, timedelta
+import re
+
+from pydantic import BaseModel, Field, ValidationError
 
 from src.db.database import connect
 from src.security.audit import record
+
+
+class PatientSearchArgs(BaseModel):
+    """Valide une recherche par nom ou téléphone."""
+    query: str = Field(min_length=2, max_length=120)
 
 
 def get_secretary_dashboard(user: dict, reference: datetime | None = None) -> dict:
@@ -80,3 +88,57 @@ def get_secretary_dashboard(user: dict, reference: datetime | None = None) -> di
         "free_slots_week": int(free_week),
         "occupancy_by_doctor": occupancy,
     }
+
+
+def search_patients(user: dict, query: str) -> dict:
+    """Recherche des patients et leurs rendez-vous sans exposer de dossier médical."""
+    if user.get("role") != "secretaire":
+        record(user, "search_patients", "patient_ids=none", False)
+        return {"ok": False, "error": "Recherche réservée au secrétariat"}
+    try:
+        args = PatientSearchArgs(query=query.strip())
+    except (ValidationError, AttributeError):
+        record(user, "search_patients", "patient_ids=invalid", False)
+        return {"ok": False, "error": "Saisissez au moins deux caractères de nom ou de téléphone."}
+
+    digits = re.sub(r"\D", "", args.query)
+    name_pattern = f"%{args.query}%"
+    with connect() as db:
+        if len(digits) >= 3:
+            patient_rows = db.execute(
+                "SELECT id,full_name,phone FROM patients "
+                "WHERE full_name LIKE ? COLLATE NOCASE OR phone LIKE ? ORDER BY full_name LIMIT 25",
+                (name_pattern, f"%{digits}%"),
+            ).fetchall()
+        else:
+            patient_rows = db.execute(
+                "SELECT id,full_name,phone FROM patients "
+                "WHERE full_name LIKE ? COLLATE NOCASE ORDER BY full_name LIMIT 25",
+                (name_pattern,),
+            ).fetchall()
+
+        patients = []
+        for patient in patient_rows:
+            appointments = db.execute(
+                """
+                SELECT a.id AS appointment_id, a.status, s.start_at,
+                       d.full_name AS doctor_name, d.specialty
+                FROM appointments a
+                JOIN slots s ON s.id=a.slot_id
+                JOIN doctors d ON d.id=s.doctor_id
+                WHERE a.patient_id=?
+                ORDER BY s.start_at DESC
+                LIMIT 25
+                """,
+                (patient["id"],),
+            ).fetchall()
+            patients.append({
+                "patient_id": int(patient["id"]),
+                "full_name": patient["full_name"],
+                "phone": patient["phone"],
+                "appointments": [dict(row) for row in appointments],
+            })
+
+    patient_ids = ",".join(sorted(str(item["patient_id"]) for item in patients)) or "none"
+    record(user, "search_patients", f"patient_ids={patient_ids}", True)
+    return {"ok": True, "items": patients}

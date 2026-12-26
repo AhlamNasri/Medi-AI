@@ -67,6 +67,32 @@ def _format_appointments(user: dict, items: list[dict]) -> str:
         lines.append(f"- {_format_datetime(item['start_at'])} — {', '.join(details)} (RDV n° {item['id']})")
     return heading + "\n" + "\n".join(lines)
 
+def _format_patient_search(items: list[dict]) -> str:
+    """Présente les correspondances sans choisir un patient ambigu."""
+    if not items:
+        return "Aucun patient correspondant trouvé."
+    if len(items) > 1:
+        lines = [
+            f"- {item['full_name']} — téléphone {item['phone']} (patient n° {item['patient_id']})"
+            for item in items
+        ]
+        return "Plusieurs patients correspondent. Lequel souhaitez-vous sélectionner ?\n" + "\n".join(lines)
+
+    patient = items[0]
+    lines = [f"Patient : {patient['full_name']} — téléphone {patient['phone']} (patient n° {patient['patient_id']})."]
+    appointments = patient.get("appointments", [])
+    if not appointments:
+        lines.append("Aucun rendez-vous trouvé pour ce patient.")
+    else:
+        lines.append("Rendez-vous :")
+        for item in appointments:
+            status = "confirmé" if item["status"] == "active" else "annulé" if item["status"] == "cancelled" else item["status"]
+            lines.append(
+                f"- {_format_datetime(item['start_at'])} — {item['doctor_name']} "
+                f"({item['specialty']}, {status}, RDV n° {item['appointment_id']})"
+            )
+    return "\n".join(lines)
+
 def _format_record_summary(patient_id: int, items: list[dict]) -> str:
     """Résume les notes enregistrées sans ajouter de faits cliniques."""
     if not items:
@@ -343,6 +369,16 @@ def _has_unrouted_action_intent(text: str) -> bool:
     explicit_action = re.search(r"\b(?:reserv\w*|annul\w*|deplac\w*|report\w*|prend\w*)\b", normalized)
     return bool((request and care_target and future_time) or (explicit_action and care_target))
 
+def _is_patient_search_request(text: str) -> bool:
+    """Repère une demande de recherche de patient par un membre du secrétariat."""
+    normalized = _normalize_intent_text(text)
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    if re.match(r"^(?:comment|pourquoi|que faire pour)\b", normalized):
+        return False
+    search = re.search(r"\b(?:recherch\w*|cherch\w*|trouv\w*|retrouv\w*|affich\w*|montre\w*|list\w*)\b", normalized)
+    target = re.search(r"\b(?:patient\w*|telephone|numero|coordonnees)\b", normalized)
+    return bool(search and target)
+
 def _is_explicit_slot_booking(text: str) -> bool:
     """Repère une demande de réservation qui nomme un créneau."""
     normalized = _normalize_intent_text(text)
@@ -520,6 +556,8 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
     how_to_question = re.match(r"\s*(?:comment|pourquoi|que faire pour)\b", text, re.I)
     action_request = not how_to_question and bool(re.search(r"\b(réserve|réserver|prendre un rendez-vous|annule mon rendez-vous|annuler mon rendez-vous|déplace mon rendez-vous|déplacer mon rendez-vous|disponibilités|liste mes rendez-vous|voir mes rendez-vous|affiche mes rendez-vous|résume le dossier|résumer le dossier)\b|\bquels?.{0,20}créneaux?.{0,15}(?:disponibles|libres)\b|\bcréneaux?.{0,15}(?:disponibles|libres)\b|\b(?:je veux|je voudrais|je souhaite).{0,35}\b(?:rendez-vous|rdv|créneau)\b", text, re.I))
     action_request = action_request or _has_unrouted_action_intent(text)
+    if user.get("role") == "secretaire":
+        action_request = action_request or _is_patient_search_request(text)
     greeting = re.fullmatch(r"\s*(?:bonjour|salut|bonsoir|merci|au revoir)[!.\s]*", text, re.I)
     if greeting:
         normalized = text.strip().lower().rstrip("!.")
@@ -607,6 +645,8 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
                     return _finish(f"Rendez-vous réservé (ID {payload['appointment_id']}).", stream_final)
                 if name == "search_documents":
                     return _finish(payload.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
+                if name == "search_patients":
+                    return _finish(_format_patient_search(payload.get("items", [])), stream_final)
             # confirmations returned directly; only the UI can execute them.
             pending = [json.loads(m["content"].split("\n",1)[1].rsplit("\n<",1)[0]) for m in messages if m.get("role")=="tool" and '"pending"' in m.get("content","")]
             if pending: return {"ok":True,"pending":pending[-1]["pending"]}

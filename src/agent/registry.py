@@ -1,11 +1,12 @@
 """Registre filtré des outils accessibles au rôle."""
 from src.security.permissions import allowed_tools
-from src.tools import appointments, documents, records
+from src.tools import appointments, documents, records, secretary
 
 FUNCTIONS = {"list_availability": appointments.list_availability, "list_appointments": appointments.list_appointments,
     "book_appointment": appointments.book_appointment, "reschedule_appointment": appointments.request_change,
     "cancel_appointment": appointments.request_change, "summarize_record": records.summarize_record,
-    "search_documents": documents.search_documents}
+    "search_documents": documents.search_documents,
+    "search_patients": secretary.search_patients}
 
 def tools_for(user: dict) -> list[dict]:
     """Produit les schémas Ollama autorisés pour la session."""
@@ -17,4 +18,5 @@ def tools_for(user: dict) -> list[dict]:
       "cancel_appointment":{"description":"Demander l'annulation d'un rendez-vous; confirmation requise", "parameters":{"type":"object","required":["appointment_id"],"properties":{"appointment_id":{"type":"integer"}}}},
       "summarize_record":{"description":"Consulter les notes d'un dossier patient", "parameters":{"type":"object","required":["patient_id"],"properties":{"patient_id":{"type":"integer"}}}},
       "search_documents":{"description":"Chercher dans les documents de clinique", "parameters":{"type":"object","required":["query"],"properties":{"query":{"type":"string"}}}}}
+    specs["search_patients"] = {"description":"Rechercher un patient par nom ou téléphone et consulter ses rendez-vous; cet outil est réservé au secrétariat", "parameters":{"type":"object","required":["query"],"properties":{"query":{"type":"string"}}}}
     return [{"type":"function","function":{"name":n,**specs[n]}} for n in allowed_tools(user["role"])]

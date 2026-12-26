@@ -6,6 +6,15 @@ from src.security.auth import authenticate
 from src.agent.loop import run_agent
 from src.tools.appointments import execute_change
 
+def french_date(value):
+    """Formate une date ISO en français sans dépendre de la locale système."""
+    from datetime import datetime
+
+    parsed = datetime.fromisoformat(value)
+    weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+    months = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+    return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year}"
+
 seed()
 st.set_page_config(page_title="Medi AI | Clinique Al Amal", page_icon="🩺", layout="centered")
 st.markdown("""
@@ -40,7 +49,7 @@ else:
     role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
     examples = {
         "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?", "Montre mes rendez-vous"],
-        "secretaire": ["Montre les rendez-vous", "Quels créneaux sont disponibles ?", "Quels sont les horaires du samedi ?"],
+        "secretaire": ["Montre les rendez-vous", "Recherche le patient Amine Exemple", "Quels créneaux sont disponibles ?"],
         "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous"],
     }
     with st.sidebar:
@@ -60,20 +69,12 @@ else:
             ["Tableau de bord", "Planning", "Patients", "Rappels", "Assistant"]
         )
         with dashboard_tab:
-            from datetime import datetime
             from src.tools.secretary import get_secretary_dashboard
 
             dashboard = get_secretary_dashboard(user)
             if not dashboard.get("ok"):
                 st.error(dashboard.get("error", "Impossible de charger le tableau de bord."))
             else:
-                weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
-                months = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
-
-                def french_date(value):
-                    parsed = datetime.fromisoformat(value)
-                    return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year}"
-
                 st.subheader(f"Vue d'ensemble — {french_date(dashboard['date'])}")
                 metrics = st.columns(4)
                 metrics[0].metric("Rendez-vous aujourd'hui", len(dashboard["appointments_today"]))
@@ -135,7 +136,44 @@ else:
         with planning_tab:
             st.info("Le planning détaillé sera disponible dans la prochaine étape.")
         with patients_tab:
-            st.info("La recherche des patients sera disponible dans la prochaine étape.")
+            from src.tools.secretary import search_patients
+
+            st.subheader("Rechercher un patient")
+            st.caption("Cherchez par nom ou par téléphone. Les dossiers médicaux ne sont pas affichés ici.")
+            with st.form("secretary_patient_search", clear_on_submit=False):
+                patient_query = st.text_input("Nom ou téléphone", placeholder="Ex. Amine ou 0600 000 000")
+                search_clicked = st.form_submit_button("Rechercher", use_container_width=True)
+            if search_clicked:
+                st.session_state.secretary_patient_results = search_patients(user, patient_query)
+
+            search_result = st.session_state.get("secretary_patient_results")
+            if search_result:
+                if not search_result.get("ok"):
+                    st.error(search_result.get("error", "Recherche impossible."))
+                elif not search_result.get("items"):
+                    st.info("Aucun patient correspondant trouvé.")
+                else:
+                    matches = search_result["items"]
+                    if len(matches) > 1:
+                        st.warning("Plusieurs patients correspondent. Choisissez le bon patient avant toute action.")
+                    for patient in matches:
+                        with st.expander(f"{patient['full_name']} — patient n° {patient['patient_id']}"):
+                            st.write(f"Téléphone : {patient['phone']}")
+                            appointments = patient.get("appointments", [])
+                            if appointments:
+                                rows = [
+                                    {
+                                        "Date et heure": f"{french_date(item['start_at'][:10])} {item['start_at'][11:16]}",
+                                        "Médecin": item["doctor_name"],
+                                        "Spécialité": item["specialty"],
+                                        "Statut": "Confirmé" if item["status"] == "active" else "Annulé",
+                                        "ID RDV": item["appointment_id"],
+                                    }
+                                    for item in appointments
+                                ]
+                                st.dataframe(rows, hide_index=True, use_container_width=True)
+                            else:
+                                st.info("Aucun rendez-vous pour ce patient.")
         with reminders_tab:
             st.info("Les rappels et l'export seront disponibles dans une prochaine étape.")
     if "messages" not in st.session_state: st.session_state.messages = []
