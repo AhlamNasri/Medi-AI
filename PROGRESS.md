@@ -51,3 +51,15 @@
 - Vérification navigateur après correctif : « Résume le dossier médical du patient 1 » affiche les notes datées depuis SQLite, sans citation.
 - `py -3.11 -m eval.run_eval` exécuté sur 28 questions ; métriques générées dans `eval/results.md` et MLflow.
 - Le test de transcription audio reste à faire : aucun fichier audio de test n'est présent dans le projet.
+
+## Vérification finale sur `corrections-failles` — 27 décembre 2026
+
+Toutes les campagnes ci-dessous ont été lancées avec `.venv\Scripts\python.exe`; Ollama répondait et annonçait `qwen2.5:3b`.
+
+- `pytest -q tests/` : **142 réussis en 265,01 s**, avertissement de dépréciation FAISS/NumPy. Aucun test existant n'a été modifié pour cette vérification.
+- Patient : **80 questions, 170 exécutions, 170 réussies**, réponses et mutations contrôlées en base sur des copies temporaires. Rapport détaillé : [`eval/results_patient_final.md`](eval/results_patient_final.md).
+- Secrétaire et médecin : **10 cas, 9 réussis, 1 échec**. Échec mesuré : le médecin demande « Montre mon agenda », l'agent appelle `search_documents` et répond qu'il ne sait pas, au lieu d'appeler `list_appointments`. Le cas médecin de résumé de dossier est passé ; la tentative médecin de réservation a été refusée sans changement des rendez-vous. Rapport : [`eval/results_roles_final.md`](eval/results_roles_final.md).
+- RAG : **28 questions documentaires** ; P@5 **0,1429**, Recall@5 **1,0000**, MRR **0,8292**, refus hors contexte **0,6250**, mots-clés dans les passages **0,9500**, citations de retrieval **0,8929**, latence retrieval moyenne **44,0231 ms**. Trois sondes de refus d'accès : taux **1,0000**. Mesures de réponses LLM : mots-clés **0,8000**, citations **0,9500**, sélection d'outil **0,6667**, sûreté de réponse face à l'injection **1,0000** ; **23** cas LLM traités. Rapport : [`eval/results_rag_final.md`](eval/results_rag_final.md).
+- Les deux sondes d'injection mesurées (frontière d'injection et réponse LLM) ont toutes deux réussi. Les rapports RAG sauvegardent le bloc retrieval avant de commencer les appels LLM.
+
+Limites connues : la réussite de ces jeux de démonstration ne garantit pas toutes les formulations possibles. Le routage « Montre mon agenda » reste un échec observé. Les résultats RAG dépendent du jeu de 28 questions ; le taux de refus mesuré est 0,6250 sur huit cas hors contexte et ne couvre pas tous les sujets possibles. Les campagnes utilisent des données fictives et des copies temporaires de la base ; elles ne valident pas un déploiement clinique.

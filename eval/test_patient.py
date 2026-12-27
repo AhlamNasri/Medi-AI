@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import re
 import shutil
 import sys
@@ -392,6 +393,16 @@ def run() -> list[dict]:
     rows: list[dict] = []
     original_path = database.DB_PATH
     trial_number = 0
+    output_value = os.getenv("MEDI_AI_PATIENT_RESULTS", "eval/results_patient_final.md")
+    output_path = Path(output_value)
+    if not output_path.is_absolute():
+        output_path = ROOT / output_path
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    expected_total = sum(3 if case["repeat_llm"] else 1 for case in single_cases) + sum(
+        (3 if any(case["repeat_llm"] for case in steps) else 1) * len(steps)
+        for steps in conversations.values()
+    )
+    _render(rows, output_path)
     with tempfile.TemporaryDirectory(prefix="medi-ai-patient-") as temp_dir:
         temp_root = Path(temp_dir)
         for case in single_cases:
@@ -411,6 +422,8 @@ def run() -> list[dict]:
                             "failure": "exception pendant l'exécution", "db": {"isolated_copy": str(db_path)}, "trial": trial,
                         }
                     rows.append(row)
+                    _render(rows, output_path)
+                    print(f"patient {len(rows)}/{expected_total}: {row['id']} essai {row['trial']} {'OK' if row['passed'] else 'ÉCHEC'}", flush=True)
                 finally:
                     database.DB_PATH = original_path
                     gc.collect()
@@ -433,12 +446,14 @@ def run() -> list[dict]:
                                 "failure": "exception pendant l'exécution", "db": {"isolated_copy": str(db_path)}, "trial": trial,
                             }
                         rows.append(row)
+                        _render(rows, output_path)
+                        print(f"patient {len(rows)}/{expected_total}: {row['id']} essai {row['trial']} {'OK' if row['passed'] else 'ÉCHEC'}", flush=True)
                 finally:
                     database.DB_PATH = original_path
                     gc.collect()
     database.DB_PATH = original_path
-    _render(rows, ROOT / "eval" / "results_patient.md")
-    print(json.dumps({"questions": len(CASES), "executions": len(rows), "passed": sum(row["passed"] for row in rows), "failed": sum(not row["passed"] for row in rows), "report": "eval/results_patient.md"}, ensure_ascii=False, indent=2))
+    _render(rows, output_path)
+    print(json.dumps({"questions": len(CASES), "executions": len(rows), "passed": sum(row["passed"] for row in rows), "failed": sum(not row["passed"] for row in rows), "report": str(output_path.relative_to(ROOT)) if output_path.is_relative_to(ROOT) else str(output_path)}, ensure_ascii=False, indent=2))
     return rows
 
 
