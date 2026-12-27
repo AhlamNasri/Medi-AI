@@ -31,6 +31,7 @@ def activate_conversation(user, conversation_id):
         save_context(user, conversation["id"], st.session_state.dialogue_context)
     st.session_state.pending_action = None
     st.session_state.secretary_pending_action = None
+    st.session_state.pop("conversation_pending_delete", None)
     st.session_state.pop("secretary_selected_patient", None)
     return {"ok": True}
 
@@ -67,6 +68,18 @@ def rename_active_conversation(user, title_key):
         st.session_state.conversation_rename_feedback = "Titre mis à jour."
     else:
         st.session_state.conversation_rename_feedback = result.get("error", "Impossible de renommer la conversation.")
+
+
+def leave_conversation_if_active(conversation_id):
+    """Détache la session du fil déplacé hors de la liste active."""
+    if st.session_state.get("current_conversation_id") != conversation_id:
+        return
+    st.session_state.current_conversation_id = None
+    st.session_state.conversation_owner_id = None
+    st.session_state.messages = []
+    st.session_state.dialogue_context = None
+    st.session_state.pending_action = None
+    st.session_state.secretary_pending_action = None
 
 def french_date(value):
     """Formate une date ISO en français sans dépendre de la locale système."""
@@ -109,7 +122,15 @@ if "user" not in st.session_state:
 else:
     user = st.session_state.user
     from src.agent.context import confirmation_summary, ensure_context, update_after_confirmation, update_from_tool
-    from src.tools.conversations import list_conversations
+    from src.tools.conversations import (
+        archive_conversation,
+        delete_conversation_permanently,
+        empty_trash,
+        list_conversations,
+        restore_conversation,
+        trash_conversation,
+        unarchive_conversation,
+    )
 
     if (
         st.session_state.get("conversation_owner_id") != user["id"]
@@ -172,6 +193,96 @@ else:
                         st.rerun()
                     st.error(opened.get("error", "Impossible d’ouvrir cette conversation."))
                 st.caption(date_label)
+                archive_col, trash_col = st.columns(2)
+                if archive_col.button("Archiver", key=f"archive_conversation_{conversation['id']}", use_container_width=True):
+                    outcome = archive_conversation(user, conversation["id"])
+                    if outcome.get("ok"):
+                        leave_conversation_if_active(conversation["id"])
+                        st.rerun()
+                    st.error(outcome.get("error", "Impossible d’archiver la conversation."))
+                if trash_col.button("Supprimer", key=f"trash_conversation_{conversation['id']}", use_container_width=True):
+                    outcome = trash_conversation(user, conversation["id"])
+                    if outcome.get("ok"):
+                        leave_conversation_if_active(conversation["id"])
+                        st.rerun()
+                    st.error(outcome.get("error", "Impossible de déplacer la conversation dans la corbeille."))
+
+        with st.expander("Archives"):
+            archived = list_conversations(user, section="archive", query=search_text)
+            if not archived.get("ok"):
+                st.error(archived.get("error", "Impossible de charger les archives."))
+            elif not archived.get("items"):
+                st.caption("Aucune conversation archivée.")
+            else:
+                for conversation in archived["items"]:
+                    if st.button(
+                        conversation["title"],
+                        key=f"open_archived_conversation_{conversation['id']}",
+                        use_container_width=True,
+                    ):
+                        outcome = unarchive_conversation(user, conversation["id"])
+                        if outcome.get("ok"):
+                            activated = activate_conversation(user, conversation["id"])
+                            if activated.get("ok"):
+                                st.rerun()
+                        st.error(outcome.get("error", "Impossible de rouvrir cette conversation."))
+                    st.caption(f"Archivée le {french_date(conversation['archived_at'][:10])}")
+                    unarchive_col, archived_trash_col = st.columns(2)
+                    if unarchive_col.button("Désarchiver", key=f"unarchive_conversation_{conversation['id']}", use_container_width=True):
+                        outcome = unarchive_conversation(user, conversation["id"])
+                        if outcome.get("ok"):
+                            st.rerun()
+                        st.error(outcome.get("error", "Impossible de désarchiver la conversation."))
+                    if archived_trash_col.button("Supprimer", key=f"trash_archived_conversation_{conversation['id']}", use_container_width=True):
+                        outcome = trash_conversation(user, conversation["id"])
+                        if outcome.get("ok"):
+                            leave_conversation_if_active(conversation["id"])
+                            st.rerun()
+                        st.error(outcome.get("error", "Impossible de déplacer la conversation dans la corbeille."))
+
+        with st.expander("Corbeille"):
+            trashed = list_conversations(user, section="trash", query=search_text)
+            if not trashed.get("ok"):
+                st.error(trashed.get("error", "Impossible de charger la corbeille."))
+            elif not trashed.get("items"):
+                st.caption("La corbeille est vide.")
+            else:
+                for conversation in trashed["items"]:
+                    st.caption(conversation["title"])
+                    restore_col, delete_col = st.columns(2)
+                    if restore_col.button("Restaurer", key=f"restore_conversation_{conversation['id']}", use_container_width=True):
+                        outcome = restore_conversation(user, conversation["id"])
+                        if outcome.get("ok"):
+                            st.rerun()
+                        st.error(outcome.get("error", "Impossible de restaurer la conversation."))
+                    if delete_col.button("Supprimer définitivement", key=f"request_delete_conversation_{conversation['id']}", use_container_width=True):
+                        st.session_state.conversation_pending_delete = {"kind": "one", "id": conversation["id"]}
+                        st.rerun()
+            if st.button("Vider la corbeille", key="request_empty_trash", use_container_width=True):
+                st.session_state.conversation_pending_delete = {"kind": "all"}
+                st.rerun()
+
+        pending_delete = st.session_state.get("conversation_pending_delete")
+        if pending_delete:
+            if pending_delete.get("kind") == "all":
+                st.warning("Confirmez-vous la suppression définitive de toutes les conversations de la corbeille ? Les messages et contextes seront effacés.")
+            else:
+                st.warning("Confirmez-vous la suppression définitive de cette conversation ? Ses messages et son contexte seront effacés.")
+            confirm_col, cancel_col = st.columns(2)
+            if confirm_col.button("Confirmer la suppression", key="confirm_conversation_delete", use_container_width=True):
+                if pending_delete.get("kind") == "all":
+                    outcome = empty_trash(user)
+                else:
+                    outcome = delete_conversation_permanently(user, pending_delete["id"])
+                if outcome.get("ok"):
+                    if pending_delete.get("kind") == "one":
+                        leave_conversation_if_active(pending_delete["id"])
+                    st.session_state.conversation_pending_delete = None
+                    st.rerun()
+                st.error(outcome.get("error", "Impossible de supprimer les conversations."))
+            if cancel_col.button("Annuler", key="cancel_conversation_delete", use_container_width=True):
+                st.session_state.conversation_pending_delete = None
+                st.rerun()
         current_title = st.session_state.get("conversation_title", "")
         rename_key = f"rename_title_{st.session_state.current_conversation_id}"
         with st.form(f"rename_conversation_{st.session_state.current_conversation_id}", clear_on_submit=True):
