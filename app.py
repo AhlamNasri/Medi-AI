@@ -6,6 +6,68 @@ from src.security.auth import authenticate
 from src.agent.loop import run_agent
 from src.tools.appointments import execute_change
 
+
+def activate_conversation(user, conversation_id):
+    """Charge un fil détenu et retire les confirmations de l’ancien fil."""
+    from src.agent.context import ensure_context
+    from src.tools.conversations import open_conversation
+
+    result = open_conversation(user, conversation_id)
+    if not result.get("ok"):
+        return result
+    conversation = result["conversation"]
+    st.session_state.current_conversation_id = conversation["id"]
+    st.session_state.conversation_owner_id = user["id"]
+    st.session_state.conversation_title = conversation["title"]
+    st.session_state.messages = [
+        {"role": item["role"], "content": item["content"]}
+        for item in result["messages"]
+        if item.get("role") in {"user", "assistant"}
+    ]
+    st.session_state.dialogue_context = ensure_context(result.get("context"), user)
+    if st.session_state.dialogue_context.get("pending_detail"):
+        st.session_state.dialogue_context["pending_detail"] = None
+        from src.tools.conversations import save_context
+        save_context(user, conversation["id"], st.session_state.dialogue_context)
+    st.session_state.pending_action = None
+    st.session_state.secretary_pending_action = None
+    st.session_state.pop("secretary_selected_patient", None)
+    return {"ok": True}
+
+
+def start_conversation(user):
+    """Crée un fil vide pour la session courante et l’active."""
+    from src.tools.conversations import create_conversation
+
+    result = create_conversation(user)
+    if not result.get("ok"):
+        return result
+    return activate_conversation(user, result["conversation_id"])
+
+
+def save_active_context(user):
+    """Enregistre le contexte de dialogue dans le fil actuellement ouvert."""
+    from src.tools.conversations import save_context
+
+    conversation_id = st.session_state.get("current_conversation_id")
+    if conversation_id is None:
+        return {"ok": False, "error": "Aucune conversation active"}
+    return save_context(user, conversation_id, st.session_state.dialogue_context)
+
+
+def rename_active_conversation(user, title_key):
+    """Renomme le fil courant depuis le champ soumis dans la barre latérale."""
+    from src.tools.conversations import rename_conversation
+
+    conversation_id = st.session_state.get("current_conversation_id")
+    title = st.session_state.get(title_key, "")
+    result = rename_conversation(user, conversation_id, title)
+    if result.get("ok"):
+        st.session_state.conversation_title = result["title"]
+        st.session_state.conversation_rename_feedback = "Titre mis à jour."
+    else:
+        st.session_state.conversation_rename_feedback = result.get("error", "Impossible de renommer la conversation.")
+
 def french_date(value):
     """Formate une date ISO en français sans dépendre de la locale système."""
     from datetime import datetime
@@ -42,17 +104,29 @@ if "user" not in st.session_state:
                 user = authenticate(username, password)
                 if user:
                     st.session_state.user = user
-                    from src.agent.context import new_context
-                    st.session_state.dialogue_context = new_context(user)
-                    st.session_state.messages = []
                     st.rerun()
                 st.error("Identifiant ou mot de passe incorrect.")
 else:
     user = st.session_state.user
     from src.agent.context import confirmation_summary, ensure_context, update_after_confirmation, update_from_tool
-    st.session_state.dialogue_context = ensure_context(
-        st.session_state.get("dialogue_context"), user
-    )
+    from src.tools.conversations import list_conversations
+
+    if (
+        st.session_state.get("conversation_owner_id") != user["id"]
+        or st.session_state.get("current_conversation_id") is None
+    ):
+        available = list_conversations(user, section="active")
+        if available.get("ok") and available.get("items"):
+            activated = activate_conversation(user, available["items"][0]["id"])
+        else:
+            activated = start_conversation(user)
+        if not activated.get("ok"):
+            st.error(activated.get("error", "Impossible d’ouvrir une conversation."))
+            st.stop()
+    else:
+        st.session_state.dialogue_context = ensure_context(
+            st.session_state.get("dialogue_context"), user
+        )
     role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
     examples = {
         "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?", "Montre mes rendez-vous"],
@@ -66,6 +140,59 @@ else:
         for question in examples.get(user["role"], []):
             st.button(question, key=f"q_{question}", use_container_width=True,
                       on_click=st.session_state.__setitem__, args=("quick", question))
+        st.divider()
+        st.subheader("Conversations")
+        if st.button("Nouvelle conversation", key="new_conversation", use_container_width=True):
+            created = start_conversation(user)
+            if created.get("ok"):
+                st.rerun()
+            st.error(created.get("error", "Impossible de créer la conversation."))
+        search_text = st.text_input(
+            "Rechercher une conversation",
+            key=f"conversation_search_{user['id']}",
+            placeholder="Titre ou texte d’un message",
+        )
+        conversation_list = list_conversations(user, section="active", query=search_text)
+        if not conversation_list.get("ok"):
+            st.error(conversation_list.get("error", "Impossible de charger les conversations."))
+        elif not conversation_list.get("items"):
+            st.caption("Aucune conversation trouvée.")
+        else:
+            for conversation in conversation_list["items"]:
+                updated = conversation["updated_at"]
+                date_label = f"{french_date(updated[:10])} · {updated[11:16]}"
+                if st.button(
+                    conversation["title"],
+                    key=f"open_conversation_{conversation['id']}",
+                    use_container_width=True,
+                    type="primary" if conversation["id"] == st.session_state.current_conversation_id else "secondary",
+                ):
+                    opened = activate_conversation(user, conversation["id"])
+                    if opened.get("ok"):
+                        st.rerun()
+                    st.error(opened.get("error", "Impossible d’ouvrir cette conversation."))
+                st.caption(date_label)
+        current_title = st.session_state.get("conversation_title", "")
+        rename_key = f"rename_title_{st.session_state.current_conversation_id}"
+        with st.form(f"rename_conversation_{st.session_state.current_conversation_id}", clear_on_submit=True):
+            st.text_input(
+                "Renommer la conversation",
+                key=rename_key,
+                placeholder=current_title,
+                max_chars=120,
+            )
+            st.form_submit_button(
+                "Renommer",
+                on_click=rename_active_conversation,
+                args=(user, rename_key),
+                use_container_width=True,
+            )
+        rename_feedback = st.session_state.pop("conversation_rename_feedback", None)
+        if rename_feedback:
+            if rename_feedback == "Titre mis à jour.":
+                st.success(rename_feedback)
+            else:
+                st.error(rename_feedback)
         st.divider()
         if st.button("Se déconnecter", use_container_width=True):
             st.session_state.clear()
@@ -325,6 +452,7 @@ else:
                         outcome = secretary_execute_change(user, pending_action)
                     if outcome.get("ok"):
                         update_after_confirmation(st.session_state.dialogue_context, pending_action, outcome)
+                        save_active_context(user)
                         refreshed = get_secretary_planning(
                             user,
                             date_from=planning_result.get("date_from"),
@@ -364,6 +492,7 @@ else:
                     {"query": patient_query},
                     st.session_state.secretary_patient_results,
                 )
+                save_active_context(user)
 
             search_result = st.session_state.get("secretary_patient_results")
             if search_result:
@@ -437,26 +566,42 @@ else:
         typed = st.chat_input("Posez une question ou demandez un rendez-vous")
         prompt = st.session_state.pop("quick", None) or typed
         if prompt:
-            previous_messages = list(st.session_state.messages)
-            st.session_state.messages.append({"role":"user","content":prompt})
-            with st.chat_message("user"): st.markdown(prompt)
-            with st.chat_message("assistant"):
-                with st.spinner("Medi AI réfléchit…"):
-                    result = run_agent(
-                        user,
-                        prompt,
-                        stream_final=True,
-                        history=previous_messages,
-                        context=st.session_state.dialogue_context,
-                    )
-                    if result.get("stream"):
-                        answer = st.write_stream(result["stream"])
-                    else:
-                        answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
-                        st.markdown(answer)
-                    st.session_state.messages.append({"role":"assistant","content":answer})
-                    if result.get("pending"):
-                        st.session_state.pending_action = result["pending"]
+            from src.tools.conversations import append_message
+
+            stored = append_message(user, st.session_state.current_conversation_id, "user", prompt)
+            if not stored.get("ok"):
+                st.error(stored.get("error", "Impossible d’enregistrer le message."))
+            else:
+                st.session_state.conversation_title = stored["title"]
+                previous_messages = list(st.session_state.messages)
+                st.session_state.messages.append({"role":"user","content":prompt})
+                with st.chat_message("user"): st.markdown(prompt)
+                with st.chat_message("assistant"):
+                    with st.spinner("Medi AI réfléchit…"):
+                        result = run_agent(
+                            user,
+                            prompt,
+                            stream_final=True,
+                            history=previous_messages,
+                            context=st.session_state.dialogue_context,
+                        )
+                        if result.get("stream"):
+                            answer = st.write_stream(result["stream"])
+                        else:
+                            answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
+                            st.markdown(answer)
+                        assistant_saved = append_message(
+                            user, st.session_state.current_conversation_id, "assistant", answer
+                        )
+                        if assistant_saved.get("ok"):
+                            st.session_state.messages.append({"role":"assistant","content":answer})
+                        else:
+                            st.error(assistant_saved.get("error", "Impossible d’enregistrer la réponse."))
+                        saved_context = save_active_context(user)
+                        if not saved_context.get("ok"):
+                            st.error(saved_context.get("error", "Impossible d’enregistrer le contexte."))
+                        if result.get("pending"):
+                            st.session_state.pending_action = result["pending"]
         if st.session_state.get("pending_action"):
             summary = confirmation_summary(st.session_state.dialogue_context, user, st.session_state.pending_action)
             st.warning(f"Confirmez-vous cette modification : {summary} ?")
@@ -464,10 +609,17 @@ else:
             if col1.button("Confirmer", key="confirm_change"):
                 outcome = execute_change(user, st.session_state.pending_action)
                 update_after_confirmation(st.session_state.dialogue_context, st.session_state.pending_action, outcome)
-                st.session_state.messages.append({"role":"assistant","content":outcome.get("message", outcome.get("error", "Action terminée"))})
+                message = outcome.get("message", outcome.get("error", "Action terminée"))
+                from src.tools.conversations import append_message
+                appended = append_message(user, st.session_state.current_conversation_id, "assistant", message)
+                if appended.get("ok"):
+                    st.session_state.messages.append({"role":"assistant","content":message})
+                save_active_context(user)
                 del st.session_state.pending_action
                 st.rerun()
             if col2.button("Annuler", key="decline_change"):
+                st.session_state.dialogue_context["pending_detail"] = None
+                save_active_context(user)
                 del st.session_state.pending_action
                 st.info("Action abandonnée.")
     if user["role"] == "medecin":
