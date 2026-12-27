@@ -133,7 +133,15 @@ else:
                     st.info("Aucun rendez-vous prévu cette semaine.")
         with planning_tab:
             from datetime import date, timedelta
-            from src.tools.secretary import get_secretary_planning
+            from src.tools.secretary import (
+                get_secretary_planning,
+                secretary_book_appointment,
+                secretary_execute_change,
+                secretary_request_change,
+            )
+
+            if st.session_state.pop("clear_planning_selection", False):
+                st.session_state.pop("secretary_planning_table", None)
 
             st.subheader("Planning des créneaux")
             st.caption("Sélectionnez une période et des filtres. Les lignes libres et réservées sont identifiées séparément.")
@@ -167,6 +175,7 @@ else:
                     specialty=None if specialty_label == "Toutes" else specialty_label,
                     status=status_value,
                 )
+                st.session_state.pop("secretary_planning_export", None)
 
             planning_result = st.session_state.get("secretary_planning_data")
             if planning_result:
@@ -201,6 +210,136 @@ else:
                         selected_item = planning_items[selected_rows[0]]
                         st.session_state.secretary_selected_slot_id = selected_item["slot_id"]
                         st.info(f"Créneau sélectionné : n° {selected_item['slot_id']} — {french_date(selected_item['start_at'][:10])} à {selected_item['start_at'][11:16]}.")
+                        st.markdown("#### Action sur le créneau")
+                        if selected_item["status"] == "free":
+                            st.caption("Une réservation demande un patient choisi dans l’onglet Patients et un motif.")
+                            selected_patient = st.session_state.get("secretary_selected_patient")
+                            if selected_patient:
+                                st.write(f"Patient choisi : {selected_patient['full_name']} (n° {selected_patient['patient_id']})")
+                                with st.form("secretary_book_action"):
+                                    reason = st.text_input("Motif du rendez-vous", max_chars=300)
+                                    book_requested = st.form_submit_button("Préparer la réservation", use_container_width=True)
+                                if book_requested:
+                                    if not reason.strip():
+                                        st.error("Saisissez un motif avant de continuer.")
+                                    else:
+                                        st.session_state.secretary_pending_action = {
+                                            "action": "book",
+                                            "slot_id": selected_item["slot_id"],
+                                            "patient_id": selected_patient["patient_id"],
+                                            "reason": reason.strip(),
+                                        }
+                            else:
+                                st.info("Recherchez le patient dans l’onglet Patients, puis cliquez sur « Choisir pour le planning ».")
+                        else:
+                            col_cancel, col_move = st.columns(2)
+                            with col_cancel:
+                                if st.button("Préparer l’annulation", key=f"secretary_cancel_{selected_item['appointment_id']}", use_container_width=True):
+                                    change = secretary_request_change(
+                                        user,
+                                        "cancel",
+                                        selected_item["appointment_id"],
+                                    )
+                                    if change.get("ok"):
+                                        st.session_state.secretary_pending_action = change["pending"]
+                                    else:
+                                        st.error(change.get("error", "Annulation impossible."))
+                            with col_move:
+                                free_slots = [
+                                    item for item in planning_items
+                                    if item["status"] == "free"
+                                    and item["doctor_id"] == selected_item["doctor_id"]
+                                ]
+                                if free_slots:
+                                    move_labels = {
+                                        f"Créneau n° {item['slot_id']} — {french_date(item['start_at'][:10])} {item['start_at'][11:16]} — {item['doctor_name']}"
+                                        : item for item in free_slots
+                                    }
+                                    move_label = st.selectbox("Nouveau créneau", list(move_labels), key="secretary_move_target")
+                                    if st.button("Préparer le déplacement", key=f"secretary_move_{selected_item['appointment_id']}", use_container_width=True):
+                                        target_item = move_labels[move_label]
+                                        change = secretary_request_change(
+                                            user,
+                                            "reschedule",
+                                            selected_item["appointment_id"],
+                                            target_item["slot_id"],
+                                        )
+                                        if change.get("ok"):
+                                            st.session_state.secretary_pending_action = change["pending"]
+                                        else:
+                                            st.error(change.get("error", "Déplacement impossible."))
+                                else:
+                                    st.info("Affichez des créneaux libres du même médecin pour préparer un déplacement.")
+
+                    if st.button("Préparer l’export CSV", key="prepare_secretary_export"):
+                        from src.tools.secretary import export_secretary_planning
+
+                        exported = export_secretary_planning(
+                            user,
+                            date_from=planning_result["date_from"],
+                            date_to=planning_result["date_to"],
+                            doctor_id=planning_result.get("doctor_id"),
+                            specialty=planning_result.get("specialty"),
+                            status=planning_result.get("status_filter", "all"),
+                        )
+                        if exported.get("ok"):
+                            st.session_state.secretary_planning_export = exported
+                        else:
+                            st.error(exported.get("error", "Export impossible."))
+                    export_result = st.session_state.get("secretary_planning_export")
+                    if export_result:
+                        st.download_button(
+                            "Télécharger le planning filtré (CSV)",
+                            data=export_result["csv"].encode("utf-8-sig"),
+                            file_name=export_result["filename"],
+                            mime="text/csv",
+                            key="download_secretary_planning",
+                            use_container_width=True,
+                        )
+
+            pending_action = st.session_state.get("secretary_pending_action")
+            if pending_action:
+                if pending_action["action"] == "book":
+                    detail = f"réserver le créneau n° {pending_action['slot_id']} au patient n° {pending_action['patient_id']}"
+                elif pending_action["action"] == "cancel":
+                    detail = f"annuler le rendez-vous n° {pending_action['appointment_id']}"
+                else:
+                    detail = f"déplacer le rendez-vous n° {pending_action['appointment_id']} vers le créneau n° {pending_action['new_slot_id']}"
+                st.warning(f"Confirmez-vous l’action : {detail} ?")
+                confirm_col, decline_col = st.columns(2)
+                if confirm_col.button("Confirmer l’action", key="confirm_secretary_action"):
+                    if pending_action["action"] == "book":
+                        outcome = secretary_book_appointment(
+                            user,
+                            slot_id=pending_action["slot_id"],
+                            patient_id=pending_action["patient_id"],
+                            reason=pending_action["reason"],
+                        )
+                    else:
+                        outcome = secretary_execute_change(user, pending_action)
+                    if outcome.get("ok"):
+                        refreshed = get_secretary_planning(
+                            user,
+                            date_from=planning_result.get("date_from"),
+                            date_to=planning_result.get("date_to"),
+                            doctor_id=planning_result.get("doctor_id"),
+                            specialty=planning_result.get("specialty"),
+                            status=planning_result.get("status_filter", "all"),
+                        )
+                        st.session_state.secretary_planning_data = refreshed
+                        st.session_state.secretary_pending_action = None
+                        st.session_state.clear_planning_selection = True
+                        if pending_action["action"] == "book":
+                            st.session_state.secretary_action_message = f"Réservation confirmée (rendez-vous n° {outcome['appointment_id']})."
+                        else:
+                            st.session_state.secretary_action_message = outcome.get("message", "Modification confirmée.")
+                        st.rerun()
+                    st.error(outcome.get("error", "Action impossible."))
+                if decline_col.button("Abandonner", key="decline_secretary_action"):
+                    st.session_state.secretary_pending_action = None
+                    st.info("Action abandonnée.")
+            if st.session_state.get("secretary_action_message"):
+                st.success(st.session_state.pop("secretary_action_message"))
         with patients_tab:
             from src.tools.secretary import search_patients
 
@@ -225,6 +364,12 @@ else:
                     for patient in matches:
                         with st.expander(f"{patient['full_name']} — patient n° {patient['patient_id']}"):
                             st.write(f"Téléphone : {patient['phone']}")
+                            if st.button("Choisir pour le planning", key=f"select_patient_{patient['patient_id']}"):
+                                st.session_state.secretary_selected_patient = {
+                                    "patient_id": patient["patient_id"],
+                                    "full_name": patient["full_name"],
+                                }
+                                st.success("Patient choisi pour la prochaine réservation.")
                             appointments = patient.get("appointments", [])
                             if appointments:
                                 rows = [
@@ -241,7 +386,33 @@ else:
                             else:
                                 st.info("Aucun rendez-vous pour ce patient.")
         with reminders_tab:
-            st.info("Les rappels et l'export seront disponibles dans une prochaine étape.")
+            from src.tools.secretary import get_secretary_reminders
+
+            st.subheader("Rendez-vous à rappeler demain")
+            st.caption("Aucun message n’est envoyé. Copiez le texte pour contacter le patient par votre canal habituel.")
+            if st.button("Actualiser la liste des rappels", key="refresh_secretary_reminders"):
+                st.session_state.secretary_reminders = get_secretary_reminders(user)
+            reminders_result = st.session_state.get("secretary_reminders")
+            if reminders_result:
+                if not reminders_result.get("ok"):
+                    st.error(reminders_result.get("error", "Impossible de charger les rappels."))
+                elif not reminders_result.get("items"):
+                    st.info(f"Aucun rendez-vous à rappeler le {french_date(reminders_result['date'])}.")
+                else:
+                    st.caption(f"{len(reminders_result['items'])} rendez-vous — {french_date(reminders_result['date'])}")
+                    for reminder in reminders_result["items"]:
+                        appointment_time = reminder["start_at"][11:16]
+                        with st.container(border=True):
+                            st.markdown(f"**{reminder['patient_name']}** — {reminder['phone']}")
+                            st.write(
+                                f"Rendez-vous à {appointment_time} avec {reminder['doctor_name']} "
+                                f"({reminder['specialty']})."
+                            )
+                            message = (
+                                f"Bonjour {reminder['patient_name']}, nous vous rappelons votre rendez-vous "
+                                f"demain à {appointment_time} avec {reminder['doctor_name']} à la Clinique Al Amal."
+                            )
+                            st.code(message, language=None)
         report_col = None
         chat_col = secretary_assistant_tab
     elif user["role"] == "medecin":
