@@ -82,7 +82,11 @@ def update_from_tool(context: dict, user: dict, name: str, args: dict, result: d
             context["last_list"] = {"kind": "patients", "ids": [], "items": []}
         return
 
-    if name == "list_availability":
+    if name == "search_documents":
+        query = args.get("query")
+        if isinstance(query, str) and query.strip():
+            context["document_topic"] = query.strip()
+    elif name == "list_availability":
         items = [_list_item(item, "availability") for item in result.get("items", [])]
         context["last_list"] = {
             "kind": "availability",
@@ -323,3 +327,33 @@ def _format_when(value: str) -> str:
         "juillet", "août", "septembre", "octobre", "novembre", "décembre",
     )
     return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year} à {parsed:%H:%M}"
+
+
+def resolve_document_followup(context: dict, text: str) -> str | None:
+    """Complète une suite documentaire courte avec le dernier sujet recherché."""
+    previous = context.get("document_topic")
+    if not isinstance(previous, str) or not previous.strip():
+        return None
+    match = re.match(
+        r"^\s*et\s+(?:(?:pour|en|concernant|au sujet de|côté)\s+)?(.+?)\s*[?!.]*\s*$",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    followup = match.group(1).strip()
+    normalized = _normalized(followup)
+    if not normalized or re.match(
+        r"^(?:comment|pourquoi|que|quand|où|ou|qui|est-ce|peux|peut|puis-je|je|nous)\b",
+        normalized,
+    ):
+        return None
+    followup = re.sub(
+        r"^(?:le|la|les|un|une|des|du|de la|de l['’])\s*",
+        "",
+        followup,
+        flags=re.IGNORECASE,
+    )
+    if not followup:
+        return None
+    return f"{previous.rstrip(' ?!.')} {followup}".strip()

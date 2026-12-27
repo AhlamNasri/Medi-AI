@@ -9,6 +9,7 @@ from pathlib import Path
 from src.agent.registry import FUNCTIONS, tools_for
 from src.agent.context import (
     ensure_context,
+    resolve_document_followup,
     resolve_simple_reference,
     set_pending_detail,
     update_from_tool,
@@ -743,7 +744,19 @@ def _run_agent_impl(
         }[normalized]
         return _finish(answer, stream_final)
     if not action_request and not greeting:
-        document_result=FUNCTIONS["search_documents"](user, query=text)
+        document_query = resolve_document_followup(context, text) if structured_context else None
+        document_query = document_query or text
+        resolved_safety = safety_response(document_query, user.get("role"))
+        if resolved_safety:
+            return _finish(resolved_safety, stream_final)
+        document_result = FUNCTIONS["search_documents"](user, query=document_query)
+        update_from_tool(
+            context,
+            user,
+            "search_documents",
+            {"query": document_query},
+            document_result,
+        )
         if document_result.get("ok"):
             return _finish(document_result.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
     llm = llm or LLMClient()
