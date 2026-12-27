@@ -126,6 +126,7 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
         }
     retrieval_started = perf_counter()
     try:
+        original_query = query
         search_query = _normalize_query(query)
         passages = retriever.search(search_query, user["role"], 5)
     except Exception:

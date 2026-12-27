@@ -57,6 +57,10 @@ if "user" not in st.session_state:
                 st.error("Identifiant ou mot de passe incorrect.")
 else:
     user = st.session_state.user
+    from src.agent.context import confirmation_summary, ensure_context, update_after_confirmation, update_from_tool
+    st.session_state.dialogue_context = ensure_context(
+        st.session_state.get("dialogue_context"), user
+    )
     role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
     examples = {
         "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?","Quels créneaux sont disponibles en médecine générale ?", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
@@ -352,6 +356,13 @@ else:
                 search_clicked = st.form_submit_button("Rechercher", use_container_width=True)
             if search_clicked:
                 st.session_state.secretary_patient_results = search_patients(user, patient_query)
+                update_from_tool(
+                    st.session_state.dialogue_context,
+                    user,
+                    "search_patients",
+                    {"query": patient_query},
+                    st.session_state.secretary_patient_results,
+                )
 
             search_result = st.session_state.get("secretary_patient_results")
             if search_result:
@@ -441,7 +452,10 @@ else:
             with st.chat_message("user"): st.markdown(prompt)
             with st.chat_message("assistant"):
                 with skeleton():
-                    result = run_agent(user, prompt, stream_final=False, history=previous_messages)
+                    result = run_agent(
+                        user, prompt, stream_final=False, history=previous_messages,
+                        context=st.session_state.dialogue_context,
+                    )
                     answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
                     st.markdown(answer)
                     st.session_state.messages.append({"role":"assistant","content":answer})
@@ -462,6 +476,7 @@ else:
             col1, col2 = st.columns(2)
             if col1.button("Confirmer l’action", key="confirm_change"):
                 outcome = execute_change(user, pending)
+                update_after_confirmation(st.session_state.dialogue_context, pending, outcome)
                 message = outcome.get("message", outcome.get("error", "Action terminée"))
                 st.session_state.messages.append({"role": "assistant", "content": message})
                 del st.session_state.pending_action

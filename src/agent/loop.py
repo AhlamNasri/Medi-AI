@@ -10,6 +10,16 @@ from typing import Any
 from pydantic import ValidationError
 
 from src.agent.registry import FUNCTIONS, tools_for
+from src.agent.context import (
+    bounded_history,
+    ensure_context,
+    is_free_followup,
+    resolve_document_followup,
+    resolve_simple_reference,
+    rewrite_uses_only_conversation_facts,
+    set_pending_detail,
+    update_from_tool,
+)
 from src.llm.client import LLMClient
 from src.obs.tracing import log_event, log_tool, request_trace
 from src.security.audit import record as audit_record
@@ -179,6 +189,58 @@ def _format_patient_search(items: list[dict], role: str) -> str:
                 f"({item['specialty']}, {status}, RDV n° {item['appointment_id']})"
             )
     return "\n".join(lines)
+
+
+def _format_record_summary(patient_id: int, items: list[dict]) -> str:
+    """Présente les notes du dossier sans ajouter de faits cliniques."""
+    if not items:
+        return "Aucune note trouvée dans ce dossier."
+    notes = [f"- {_format_date(item['date'])} : {item['content']}" for item in items]
+    return f"Synthèse du dossier patient {patient_id} ({len(notes)} notes) :\n" + "\n".join(notes)
+
+
+def _rewrite_free_followup(llm, text: str, history: list[dict]) -> str | None:
+    """Réécrit une suite courte sans ajouter de faits absents de l'historique."""
+    if not history:
+        return None
+    conversation = [*history, {"role": "user", "content": text}]
+    source = "\n".join(item.get("content", "") for item in conversation)
+    data = json.dumps(conversation, ensure_ascii=False)
+    prompt = (
+        "Réécris le dernier message comme une question autonome, en t'appuyant seulement sur la conversation. "
+        "N'ajoute aucun nom, date, spécialité, motif, identifiant ou fait absent. "
+        "Ne réponds pas. Retourne uniquement la question réécrite.\n"
+        f"{wrap_untrusted('historique_conversation', data)}"
+    )
+    try:
+        result = llm.chat([{"role": "user", "content": prompt}], tools=[])
+        candidate = result.get("message", {}).get("content", "").strip().strip('"“”')
+    except Exception:
+        return None
+    if not candidate or len(candidate) > 300 or "?" not in candidate:
+        return None
+    return candidate if rewrite_uses_only_conversation_facts(candidate, source) else None
+
+
+def _is_patient_reference_followup(text: str) -> bool:
+    """Repère une demande de suivi qui désigne un patient par pronom."""
+    normalized = _normalize_intent_text(text)
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    return bool(
+        re.search(r"\b(?:lui|elle|ce patient|cette patiente|son|sa|ses)\b", normalized)
+        and re.search(r"\b(?:info\w*|renseignement\w*|detail\w*|telephone|numero|coordonnees|rendez vous|rdv|dossier|compte rendu|antecedent\w*|parle\w*)\b", normalized)
+    )
+
+
+def _last_patient_search_context(history: list[dict] | None) -> tuple[str | None, bool]:
+    """Extrait seulement le dernier résultat de recherche affiché au secrétariat."""
+    if not history or history[-1].get("role") != "assistant":
+        return None, False
+    content = history[-1].get("content", "")
+    if content.startswith("Plusieurs patients correspondent."):
+        return None, True
+    match = re.match(r"^Patient\s*:\s*(?P<name>.+?)\s+— téléphone .+?\s+\(patient n°\s*\d+\)\.", content, re.I)
+    return (match.group("name"), False) if match else (None, False)
 
 
 def _format_availability(items: list[dict], filters: dict, daypart: str | None = None) -> str:
@@ -372,13 +434,39 @@ def _run_agent(
     llm: LLMClient | None = None,
     stream_final: bool = False,
     history: list[dict] | None = None,
+    context: dict | None = None,
 ) -> dict:
     """Laisse le modèle choisir les outils et poursuit jusqu'à la réponse finale."""
+    structured_context = context is not None
+    context = ensure_context(context, user)
+    history = bounded_history(history)
+    document_followup = resolve_document_followup(context, text)
+    if document_followup:
+        text = document_followup
     if user.get("role") != "medecin" and RECORD_REQUEST.search(text):
         _audit_denied_record_request(user, text)
     safety = safety_response(text, user.get("role"))
     if safety:
         return {"ok": True, "answer": safety}
+
+    if user.get("role") == "secretaire" and _is_patient_reference_followup(text):
+        normalized = _normalize_intent_text(text)
+        normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+        if re.search(r"\b(?:dossier|medical|maladie|diagnostic|traitement|compte rendu|antecedent)\b", normalized):
+            return {"ok": True, "answer": "L’accès aux dossiers médicaux et aux comptes rendus est réservé aux médecins."}
+        patient_name = context.get("last_patient_name") if structured_context else None
+        ambiguous = False
+        if not patient_name:
+            patient_name, ambiguous = _last_patient_search_context(history)
+        if ambiguous:
+            return {"ok": True, "answer": "Les derniers résultats contiennent plusieurs patients. Précisez son nom ou relancez la recherche avec son téléphone."}
+        if not patient_name:
+            return {"ok": True, "answer": "Je n’ai pas de patient unique dans les derniers résultats. Recherchez son nom ou son téléphone."}
+        payload = FUNCTIONS["search_patients"](user, query=patient_name)
+        update_from_tool(context, user, "search_patients", {"query": patient_name}, payload)
+        if payload.get("ok"):
+            return {"ok": True, "answer": _format_patient_search(payload.get("items", []), "secretaire")}
+        return {"ok": False, "error": payload.get("error", "Impossible de retrouver ce patient.")}
 
     try:
         llm = llm or LLMClient()
@@ -392,10 +480,85 @@ def _run_agent(
         if safety:
             return {"ok": True, "answer": safety}
 
-    context = _last_availability_context(history)
+    if structured_context:
+        reference = resolve_simple_reference(context, text)
+        if reference and reference.get("status") == "ambiguous":
+            return {"ok": True, "answer": reference["message"]}
+        if reference and reference.get("status") == "resolved":
+            item = reference["item"]
+            kind = reference.get("kind")
+            action = reference.get("action")
+            if kind == "patient_reference":
+                patient_id = int(item["patient_id"])
+                if user.get("role") == "medecin":
+                    payload = FUNCTIONS["summarize_record"](user, patient_id=patient_id)
+                    update_from_tool(context, user, "summarize_record", {"patient_id": patient_id}, payload)
+                    return {"ok": True, "answer": _format_record_summary(patient_id, payload.get("items", []))} if payload.get("ok") else {"ok": False, "error": payload.get("error", "Accès au dossier impossible.")}
+                if user.get("role") == "secretaire" and context.get("last_patient_name"):
+                    payload = FUNCTIONS["search_patients"](user, query=context["last_patient_name"])
+                    update_from_tool(context, user, "search_patients", {"query": context["last_patient_name"]}, payload)
+                    return {"ok": True, "answer": _format_patient_search(payload.get("items", []), "secretaire")} if payload.get("ok") else {"ok": False, "error": payload.get("error", "Recherche impossible.")}
+                return {"ok": True, "answer": "Je n’ai pas de patient unique dans le contexte récent. Précisez son nom ou son identifiant."}
+            if kind == "patients" and user.get("role") == "secretaire":
+                payload = FUNCTIONS["search_patients"](user, query=item.get("patient_name", ""))
+                update_from_tool(context, user, "search_patients", {"query": item.get("patient_name", "")}, payload)
+                return {"ok": True, "answer": _format_patient_search(payload.get("items", []), "secretaire")} if payload.get("ok") else {"ok": False, "error": payload.get("error", "Recherche impossible.")}
+            if kind == "appointments" and action in {"cancel", "reschedule"}:
+                if action == "reschedule":
+                    return {"ok": True, "answer": "Quel créneau libre souhaitez-vous choisir pour ce déplacement ?"}
+                from src.tools.appointments import request_change
+                appointment_id = int(item.get("appointment_id", item.get("id")))
+                payload = request_change(user, "cancel", appointment_id)
+                if payload.get("ok"):
+                    set_pending_detail(context, item, kind, action)
+                update_from_tool(context, user, "cancel_appointment", {"appointment_id": appointment_id}, payload)
+                return payload
+            if kind == "availability" and action == "book":
+                reason = _explicit_booking_reason(text, history)
+                slot_id = int(item["slot_id"])
+                if reason is None:
+                    return {"ok": True, "answer": f"Le créneau désigné est le créneau n° {slot_id} du {item.get('start_at', '')[0:10]} à {item.get('start_at', '')[11:16]}. Quel est le motif du rendez-vous ?"}
+                payload = FUNCTIONS["book_appointment"](user, slot_id=slot_id, reason=reason)
+                update_from_tool(context, user, "book_appointment", {"slot_id": slot_id, "reason": reason}, payload)
+                return {"ok": True, "answer": f"Rendez-vous réservé (ID {payload['appointment_id']})."} if payload.get("ok") else {"ok": False, "error": payload.get("error", "La réservation a échoué.")}
+
+        if context.get("last_list", {}).get("kind") == "availability" and _is_daypart_followup(text):
+            filters = {
+                key: value for key, value in {
+                    "specialty": context.get("specialty"),
+                    "date_from": context.get("date_from"),
+                    "date_to": context.get("date_to"),
+                }.items() if value is not None
+            }
+            payload = FUNCTIONS["list_availability"](user, **filters)
+            update_from_tool(context, user, "list_availability", filters, payload)
+            if not payload.get("ok"):
+                return {"ok": False, "error": payload.get("error", "Impossible de lire les disponibilités.")}
+            items = _filter_availability_daypart(payload.get("items", []), _daypart_from_text(text) or "morning")
+            return {"ok": True, "answer": _format_availability(items, filters, _daypart_from_text(text))}
+
+        if is_free_followup(text) and not document_followup:
+            rewritten = _rewrite_free_followup(llm, text, history or [])
+            if not rewritten:
+                return {"ok": True, "answer": "Je n’ai pas réussi à rattacher cette suite au contexte. Pouvez-vous préciser votre demande ?"}
+            text = rewritten
+
+        if (
+            not _is_availability_request(text)
+            and not RECORD_REQUEST.search(text)
+            and not re.search(r"\b(?:mes\s+)?rendez[- ]vous\b", text, re.I)
+            and not SOCIAL_ONLY.fullmatch(text)
+        ):
+            payload = FUNCTIONS["search_documents"](user, query=text)
+            update_from_tool(context, user, "search_documents", {"query": text}, payload)
+            if payload.get("ok"):
+                return {"ok": True, "answer": payload.get("answer", "Je ne sais pas d'après les documents de la clinique.")}
+            return {"ok": False, "error": payload.get("error", "La recherche documentaire a échoué.")}
+
+    availability_context = _last_availability_context(history)
     selection = _selection_index(text)
-    if context and selection is not None:
-        _, previous_answer = context
+    if availability_context and selection is not None:
+        _, previous_answer = availability_context
         slots = _displayed_availability_slots(previous_answer)
         if selection >= len(slots):
             return {"ok": True, "answer": "La liste précédente ne contient pas ce créneau. Lequel souhaitez-vous choisir ?"}
@@ -417,11 +580,12 @@ def _run_agent(
             return {"ok": True, "answer": f"Rendez-vous réservé (ID {payload['appointment_id']})."}
         return {"ok": True, "answer": payload.get("error", "La réservation a échoué.")}
 
-    if _is_daypart_followup(text) and context:
-        query = context[0]
+    if _is_daypart_followup(text) and availability_context:
+        query = availability_context[0]
         daypart = _daypart_from_text(text)
         filters = _availability_filters_from_text(query)
         payload = FUNCTIONS["list_availability"](user, **filters)
+        update_from_tool(context, user, "list_availability", filters, payload)
         if not payload.get("ok"):
             return {"ok": False, "error": payload.get("error", "La recherche de créneaux a échoué.")}
         items = _filter_availability_daypart(payload.get("items", []), daypart or "morning")
@@ -430,6 +594,7 @@ def _run_agent(
     if _is_availability_request(text):
         filters = _availability_filters_from_text(text)
         payload = FUNCTIONS["list_availability"](user, **filters)
+        update_from_tool(context, user, "list_availability", filters, payload)
         if not payload.get("ok"):
             return {"ok": False, "error": payload.get("error", "La recherche de créneaux a échoué.")}
         daypart = _daypart_from_text(text)
@@ -501,6 +666,7 @@ def _run_agent(
             arguments = function.get("arguments", {})
             tool_start = time.perf_counter()
             payload = _call_tool(user, name, arguments, text)
+            update_from_tool(context, user, name, arguments, payload)
             if name == "search_documents":
                 document_search_attempted = True
             elapsed_ms = (time.perf_counter() - tool_start) * 1000
@@ -542,12 +708,13 @@ def run_agent(
     llm: LLMClient | None = None,
     stream_final: bool = False,
     history: list[dict] | None = None,
+    context: dict | None = None,
 ) -> dict:
     """Trace une requête complète sans enregistrer les messages utilisateur."""
     started = time.perf_counter()
     with request_trace("agent-request"):
         try:
-            result = _run_agent(user, text, llm, stream_final, history)
+            result = _run_agent(user, text, llm, stream_final, history, context)
         except Exception:
             result = {"ok": False, "error": "La demande n'a pas pu être traitée. Réessayez."}
         log_event(
