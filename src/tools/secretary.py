@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from src.db.database import connect
 from src.security.audit import record
+from src.tools.appointments import book_appointment, execute_change, request_change
 
 
 class PatientSearchArgs(BaseModel):
@@ -226,4 +227,61 @@ def get_secretary_planning(
         row["is_booked"] = bool(row["is_booked"])
 
     record(user, "secretary_planning", "planning", True)
-    return {"ok": True, "items": rows, "doctors": doctors}
+    return {
+        "ok": True,
+        "items": rows,
+        "doctors": doctors,
+        "date_from": start_date.isoformat(),
+        "date_to": end_date.isoformat(),
+        "doctor_id": args.doctor_id,
+        "specialty": args.specialty,
+        "status_filter": args.status,
+    }
+
+
+def secretary_book_appointment(user: dict, slot_id: int, patient_id: int, reason: str) -> dict:
+    """Réserve un créneau pour un patient après validation du rôle secrétaire."""
+    if user.get("role") != "secretaire":
+        record(user, "secretary_book_appointment", f"slot_id={slot_id}", False)
+        return {"ok": False, "error": "Réservation réservée au secrétariat"}
+    result = book_appointment(user, slot_id=slot_id, patient_id=patient_id, reason=reason)
+    record(user, "secretary_book_appointment", f"slot_id={slot_id};patient_id={patient_id}", bool(result.get("ok")))
+    return result
+
+
+def secretary_request_change(
+    user: dict,
+    action: str,
+    appointment_id: int,
+    new_slot_id: int | None = None,
+) -> dict:
+    """Crée une demande de déplacement ou d'annulation à confirmer."""
+    if user.get("role") != "secretaire":
+        record(user, "secretary_request_change", f"appointment_id={appointment_id}", False)
+        return {"ok": False, "error": "Modification réservée au secrétariat"}
+    result = request_change(user, action, appointment_id, new_slot_id)
+    new_target = f";new_slot_id={new_slot_id}" if new_slot_id is not None else ""
+    record(
+        user,
+        "secretary_request_change",
+        f"appointment_id={appointment_id}{new_target}",
+        bool(result.get("ok")),
+    )
+    return result
+
+
+def secretary_execute_change(user: dict, pending: dict) -> dict:
+    """Exécute le changement après le clic de confirmation et audite les IDs."""
+    appointment_id = pending.get("appointment_id")
+    if user.get("role") != "secretaire":
+        record(user, "secretary_execute_change", f"appointment_id={appointment_id}", False)
+        return {"ok": False, "error": "Modification réservée au secrétariat"}
+    result = execute_change(user, pending)
+    new_target = f";new_slot_id={pending.get('new_slot_id')}" if pending.get("new_slot_id") is not None else ""
+    record(
+        user,
+        "secretary_execute_change",
+        f"appointment_id={appointment_id}{new_target}",
+        bool(result.get("ok")),
+    )
+    return result
