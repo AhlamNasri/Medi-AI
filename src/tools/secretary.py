@@ -1,6 +1,9 @@
 """Outils réservés au secrétariat médical."""
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import re
+import unicodedata
+
+from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -11,6 +14,15 @@ from src.security.audit import record
 class PatientSearchArgs(BaseModel):
     """Valide une recherche par nom ou téléphone."""
     query: str = Field(min_length=2, max_length=120)
+
+
+class PlanningArgs(BaseModel):
+    """Valide les filtres de planning."""
+    date_from: str | None = None
+    date_to: str | None = None
+    doctor_id: int | None = Field(default=None, ge=1)
+    specialty: str | None = Field(default=None, min_length=1, max_length=80)
+    status: Literal["all", "free", "booked"] = "all"
 
 
 def get_secretary_dashboard(user: dict, reference: datetime | None = None) -> dict:
@@ -142,3 +154,76 @@ def search_patients(user: dict, query: str) -> dict:
     patient_ids = ",".join(sorted(str(item["patient_id"]) for item in patients)) or "none"
     record(user, "search_patients", f"patient_ids={patient_ids}", True)
     return {"ok": True, "items": patients}
+
+
+def _normalize_filter(value: str) -> str:
+    """Normalise un filtre texte sans tenir compte des accents ni de la casse."""
+    plain = unicodedata.normalize("NFKD", value.casefold())
+    return " ".join("".join(char for char in plain if not unicodedata.combining(char)).split())
+
+
+def get_secretary_planning(
+    user: dict,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    doctor_id: int | None = None,
+    specialty: str | None = None,
+    status: str = "all",
+) -> dict:
+    """Retourne les créneaux filtrés sans motif ni donnée de dossier."""
+    if user.get("role") != "secretaire":
+        record(user, "secretary_planning", "planning", False)
+        return {"ok": False, "error": "Planning réservé au secrétariat"}
+    try:
+        args = PlanningArgs(
+            date_from=date_from,
+            date_to=date_to,
+            doctor_id=doctor_id,
+            specialty=specialty,
+            status=status,
+        )
+        start_date = date.fromisoformat(args.date_from) if args.date_from else date.today()
+        end_date = date.fromisoformat(args.date_to) if args.date_to else start_date + timedelta(days=6)
+    except (ValidationError, TypeError, ValueError):
+        record(user, "secretary_planning", "planning", False)
+        return {"ok": False, "error": "Filtres de planning invalides."}
+    if end_date < start_date:
+        record(user, "secretary_planning", "planning", False)
+        return {"ok": False, "error": "La date de fin doit suivre la date de début."}
+
+    start_at = datetime.combine(start_date, datetime.min.time()).isoformat(timespec="seconds")
+    end_at = datetime.combine(end_date + timedelta(days=1), datetime.min.time()).isoformat(timespec="seconds")
+    query = """
+        SELECT s.id AS slot_id, s.start_at, s.is_booked,
+               d.id AS doctor_id, d.full_name AS doctor_name, d.specialty,
+               a.id AS appointment_id, a.patient_id, p.full_name AS patient_name
+        FROM slots s
+        JOIN doctors d ON d.id=s.doctor_id
+        LEFT JOIN appointments a ON a.slot_id=s.id AND a.status='active'
+        LEFT JOIN patients p ON p.id=a.patient_id
+        WHERE s.start_at>=? AND s.start_at<?
+    """
+    params: list = [start_at, end_at]
+    if args.doctor_id is not None:
+        query += " AND d.id=?"
+        params.append(args.doctor_id)
+    if args.status == "free":
+        query += " AND s.is_booked=0"
+    elif args.status == "booked":
+        query += " AND s.is_booked=1"
+    query += " ORDER BY s.start_at,d.full_name"
+
+    with connect() as db:
+        rows = [dict(row) for row in db.execute(query, params).fetchall()]
+        doctors = [dict(row) for row in db.execute(
+            "SELECT id AS doctor_id,full_name AS doctor_name,specialty FROM doctors ORDER BY full_name"
+        ).fetchall()]
+    if args.specialty:
+        wanted = _normalize_filter(args.specialty)
+        rows = [row for row in rows if _normalize_filter(row["specialty"]) == wanted]
+    for row in rows:
+        row["status"] = "booked" if row["is_booked"] else "free"
+        row["is_booked"] = bool(row["is_booked"])
+
+    record(user, "secretary_planning", "planning", True)
+    return {"ok": True, "items": rows, "doctors": doctors}

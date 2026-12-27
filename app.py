@@ -134,7 +134,75 @@ else:
                 else:
                     st.info("Aucun rendez-vous prévu cette semaine.")
         with planning_tab:
-            st.info("Le planning détaillé sera disponible dans la prochaine étape.")
+            from datetime import date, timedelta
+            from src.tools.secretary import get_secretary_planning
+
+            st.subheader("Planning des créneaux")
+            st.caption("Sélectionnez une période et des filtres. Les lignes libres et réservées sont identifiées séparément.")
+            doctor_options = dashboard.get("occupancy_by_doctor", []) if dashboard.get("ok") else []
+            doctor_labels = ["Tous les médecins"] + [
+                f"{item['doctor_id']} — {item['doctor_name']}" for item in doctor_options
+            ]
+            specialties = sorted({item["specialty"] for item in doctor_options})
+            with st.form("secretary_planning_filters"):
+                date_left, date_right = st.columns(2)
+                with date_left:
+                    planning_start = st.date_input("Du", value=date.today(), format="DD/MM/YYYY")
+                with date_right:
+                    planning_end = st.date_input("Au", value=date.today() + timedelta(days=6), format="DD/MM/YYYY")
+                filter_left, filter_middle, filter_right = st.columns(3)
+                with filter_left:
+                    doctor_label = st.selectbox("Médecin", doctor_labels)
+                with filter_middle:
+                    specialty_label = st.selectbox("Spécialité", ["Toutes"] + specialties)
+                with filter_right:
+                    status_label = st.selectbox("Statut", ["Tous", "Libres", "Réservés"])
+                planning_clicked = st.form_submit_button("Afficher le planning", use_container_width=True)
+            if planning_clicked:
+                selected_doctor_id = int(doctor_label.split(" — ", 1)[0]) if doctor_label != "Tous les médecins" else None
+                status_value = {"Tous": "all", "Libres": "free", "Réservés": "booked"}[status_label]
+                st.session_state.secretary_planning_data = get_secretary_planning(
+                    user,
+                    date_from=planning_start.isoformat(),
+                    date_to=planning_end.isoformat(),
+                    doctor_id=selected_doctor_id,
+                    specialty=None if specialty_label == "Toutes" else specialty_label,
+                    status=status_value,
+                )
+
+            planning_result = st.session_state.get("secretary_planning_data")
+            if planning_result:
+                if not planning_result.get("ok"):
+                    st.error(planning_result.get("error", "Impossible de charger le planning."))
+                elif not planning_result.get("items"):
+                    st.info("Aucun créneau ne correspond à ces filtres.")
+                else:
+                    planning_items = planning_result["items"]
+                    rows = [
+                        {
+                            "Statut": "🟢 Libre" if item["status"] == "free" else "🔵 Réservé",
+                            "Date et heure": f"{french_date(item['start_at'][:10])} {item['start_at'][11:16]}",
+                            "Médecin": item["doctor_name"],
+                            "Spécialité": item["specialty"],
+                            "Patient": item.get("patient_name") or "—",
+                            "ID RDV": item.get("appointment_id") or "—",
+                            "ID créneau": item["slot_id"],
+                        }
+                        for item in planning_items
+                    ]
+                    selected_table = st.dataframe(
+                        rows,
+                        hide_index=True,
+                        use_container_width=True,
+                        key="secretary_planning_table",
+                        on_select="rerun",
+                        selection_mode="single-row",
+                    )
+                    selected_rows = selected_table.selection.rows
+                    if selected_rows:
+                        selected_item = planning_items[selected_rows[0]]
+                        st.session_state.secretary_selected_slot_id = selected_item["slot_id"]
+                        st.info(f"Créneau sélectionné : n° {selected_item['slot_id']} — {french_date(selected_item['start_at'][:10])} à {selected_item['start_at'][11:16]}.")
         with patients_tab:
             from src.tools.secretary import search_patients
 
