@@ -89,7 +89,7 @@ def french_date(value):
     return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year}"
 
 seed()
-st.set_page_config(page_title="Medi AI | Clinique Al Amal", page_icon="🩺", layout="wide")
+st.set_page_config(page_title="Medi AI | Clinique Al Amal", layout="wide")
 st.markdown("""
 <style>
     [data-testid="stMainBlockContainer"] { max-width: 1500px; padding-top: 2rem; }
@@ -650,7 +650,7 @@ else:
     with chat_col:
         if "messages" not in st.session_state: st.session_state.messages = []
         if not st.session_state.messages and "quick" not in st.session_state:
-            st.write("Bonjour 👋 Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
+            st.write("Bonjour Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
         for item in st.session_state.messages:
             with st.chat_message(item["role"]): st.markdown(item["content"])
         typed = st.chat_input("Posez une question ou demandez un rendez-vous")

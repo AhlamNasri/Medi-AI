@@ -94,7 +94,7 @@ def _home(upcoming):
     st.markdown(f'<div class="rdv"><span class="dot"></span><strong>{_date(a["start_at"])}</strong><br>'
                 f'{escape(a["full_name"])} · {escape(a["specialty"])}<br>Motif : {escape(a["reason"])}</div>',
                 unsafe_allow_html=True)
-    st.download_button("📅 Ajouter à mon agenda", _calendar(a), f"rdv-{a['id']}.ics", "text/calendar")
+    st.download_button("Ajouter à mon agenda", _calendar(a), f"rdv-{a['id']}.ics", "text/calendar")
 
 
 def _booking():
@@ -149,7 +149,7 @@ def render_patient(user):
     if flash:
         (st.success if flash[0] else st.error)(flash[1])
     home, booking, manage, assistant = st.tabs(
-        ["🏠 Accueil", "➕ Prendre rendez-vous", "📋 Mes rendez-vous", "💬 Assistant"])
+        ["Accueil", "Prendre rendez-vous", "Mes rendez-vous", "Assistant"])
     appointments = _my_appointments(user)
     now = datetime.now().isoformat(timespec="minutes")
     upcoming = [a for a in appointments if a["status"] == "active" and a["start_at"] > now]

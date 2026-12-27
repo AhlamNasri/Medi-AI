@@ -122,6 +122,14 @@ def _is_explicit_slot_booking(text: str) -> bool:
     )
 
 
+def _is_booking_request(text: str) -> bool:
+    """Repère une demande de réservation naturelle sans ID de créneau explicite."""
+    normalized = _normalize_intent_text(text)
+    return bool(
+        re.search(r"\b(?:reserv\w*|prend\w* (?:un? )?(?:rendez[- ]vous|rdv)|book\w*|prendre (?:un? )?(?:rendez[- ]vous|rdv))\b", normalized)
+    )
+
+
 def _is_availability_request(text: str) -> bool:
     """Repère les demandes directes de créneaux, sans router les questions de procédure."""
     plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
@@ -388,9 +396,9 @@ def _call_tool(
             BookArgs.model_validate(candidate)
         except ValidationError as exc:
             return {"ok": False, "error": f"Arguments invalides pour cet outil : {exc}"}
-        if reason is None:
+        if reason is None and not candidate.get("reason"):
             return {"ok": False, "error": "Quel motif souhaitez-vous indiquer pour ce rendez-vous ?"}
-        arguments["reason"] = reason
+        arguments["reason"] = reason or candidate.get("reason") or "motif à préciser"
 
     if name in {"cancel_appointment", "reschedule_appointment"}:
         explicit_id = EXPLICIT_APPOINTMENT_ID.search(current_text)
@@ -545,6 +553,7 @@ def _run_agent(
 
         if (
             not _is_availability_request(text)
+            and not _is_booking_request(text)
             and not RECORD_REQUEST.search(text)
             and not re.search(r"\b(?:mes\s+)?rendez[- ]vous\b", text, re.I)
             and not SOCIAL_ONLY.fullmatch(text)
@@ -590,6 +599,49 @@ def _run_agent(
             return {"ok": False, "error": payload.get("error", "La recherche de créneaux a échoué.")}
         items = _filter_availability_daypart(payload.get("items", []), daypart or "morning")
         return {"ok": True, "answer": _format_availability(items, filters, daypart)}
+
+    if _is_booking_request(text):
+        filters = _availability_filters_from_text(text)
+        reason = _explicit_booking_reason(text, history)
+        if not reason:
+            # Extrait le motif entre le verbe de réservation et la date/heure
+            normalized = _normalize_intent_text(text)
+            # Supprime le verbe et les articles, garde ce qui reste avant la date
+            cleaned = re.sub(
+                r"\b(?:je veux |je vais |je voudrais |je souhaite |reserv\w*|prend\w*|book\w*|un? |une? |rendez[- ]vous|rdv|pour le|pour une? )\b",
+                " ",
+                normalized,
+            )
+            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+            # Supprime la date et ce qui suit
+            cleaned = re.sub(
+                r"\s+(?:le|mardi|mercredi|jeudi|vendredi|samedi|dimanche|lundi|demain|aujourd|20\d{2}|\d{1,2}[/.-]).*$",
+                "",
+                cleaned,
+            )
+            reason = cleaned.strip() if cleaned.strip() else None
+        if not reason:
+            return {"ok": True, "answer": "Quel motif souhaitez-vous indiquer pour ce rendez-vous ?"}
+        if "book_appointment" not in allowed_tools(user.get("role", "")):
+            return {"ok": True, "answer": "La réservation n'est pas autorisée pour votre rôle."}
+        try:
+            payload = FUNCTIONS["list_availability"](user, **filters)
+        except Exception as exc:
+            return {"ok": False, "error": f"Impossible de chercher les créneaux : {exc}"}
+        update_from_tool(context, user, "list_availability", filters, payload)
+        if not payload.get("ok"):
+            return {"ok": False, "error": payload.get("error", "La recherche de créneaux a échoué.")}
+        items = payload.get("items", [])
+        if not items:
+            return {"ok": True, "answer": "Aucun créneau disponible pour cette date."}
+        selected = items[0]
+        try:
+            result = _call_tool(user, "book_appointment", {"slot_id": selected["id"], "reason": reason}, text)
+        except Exception as exc:
+            return {"ok": False, "error": f"Erreur lors de la réservation : {exc}"}
+        if result.get("ok") and result.get("pending"):
+            return {"ok": True, "pending": result["pending"]}
+        return {"ok": True, "answer": result.get("error", "La réservation a échoué.")}
 
     if _is_availability_request(text):
         filters = _availability_filters_from_text(text)
