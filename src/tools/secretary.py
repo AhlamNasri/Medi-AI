@@ -1,5 +1,7 @@
 """Outils réservés au secrétariat médical."""
 from datetime import date, datetime, timedelta
+import csv
+from io import StringIO
 import re
 import unicodedata
 
@@ -285,3 +287,66 @@ def secretary_execute_change(user: dict, pending: dict) -> dict:
         bool(result.get("ok")),
     )
     return result
+
+
+def get_secretary_reminders(user: dict, reference: date | None = None) -> dict:
+    """Retourne les rendez-vous actifs de demain pour préparer les rappels."""
+    if user.get("role") != "secretaire":
+        record(user, "secretary_reminders", "appointment_ids=none", False)
+        return {"ok": False, "error": "Rappels réservés au secrétariat"}
+    tomorrow = (reference or date.today()) + timedelta(days=1)
+    day_start = datetime.combine(tomorrow, datetime.min.time()).isoformat(timespec="seconds")
+    day_end = datetime.combine(tomorrow + timedelta(days=1), datetime.min.time()).isoformat(timespec="seconds")
+    with connect() as db:
+        rows = db.execute(
+            """
+            SELECT a.id AS appointment_id, a.patient_id, p.full_name AS patient_name,
+                   p.phone, s.start_at, d.full_name AS doctor_name, d.specialty
+            FROM appointments a
+            JOIN patients p ON p.id=a.patient_id
+            JOIN slots s ON s.id=a.slot_id
+            JOIN doctors d ON d.id=s.doctor_id
+            WHERE a.status='active' AND s.start_at>=? AND s.start_at<?
+            ORDER BY s.start_at, a.id
+            """,
+            (day_start, day_end),
+        ).fetchall()
+    reminders = [dict(row) for row in rows]
+    appointment_ids = ",".join(str(item["appointment_id"]) for item in reminders) or "none"
+    record(user, "secretary_reminders", f"appointment_ids={appointment_ids}", True)
+    return {"ok": True, "date": tomorrow.isoformat(), "items": reminders}
+
+
+def export_secretary_planning(
+    user: dict,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    doctor_id: int | None = None,
+    specialty: str | None = None,
+    status: str = "all",
+) -> dict:
+    """Construit le CSV du planning filtré sans motif ni donnée médicale."""
+    if user.get("role") != "secretaire":
+        record(user, "export_secretary_planning", "slot_ids=none", False)
+        return {"ok": False, "error": "Export réservé au secrétariat"}
+    result = get_secretary_planning(user, date_from, date_to, doctor_id, specialty, status)
+    if not result.get("ok"):
+        record(user, "export_secretary_planning", "slot_ids=invalid", False)
+        return result
+    output = StringIO(newline="")
+    fields = [
+        "slot_id", "start_at", "doctor_id", "doctor_name", "specialty", "status",
+        "patient_id", "patient_name", "appointment_id",
+    ]
+    writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for item in result["items"]:
+        writer.writerow(item)
+    slot_ids = ",".join(str(item["slot_id"]) for item in result["items"]) or "none"
+    record(user, "export_secretary_planning", f"slot_ids={slot_ids}", True)
+    return {
+        "ok": True,
+        "csv": output.getvalue(),
+        "filename": f"planning_{result['date_from']}_{result['date_to']}.csv",
+        "count": len(result["items"]),
+    }

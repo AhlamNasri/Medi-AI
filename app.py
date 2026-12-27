@@ -177,6 +177,7 @@ else:
                     specialty=None if specialty_label == "Toutes" else specialty_label,
                     status=status_value,
                 )
+                st.session_state.pop("secretary_planning_export", None)
 
             planning_result = st.session_state.get("secretary_planning_data")
             if planning_result:
@@ -268,6 +269,32 @@ else:
                                 else:
                                     st.info("Affichez aussi les créneaux libres dans les filtres pour préparer un déplacement.")
 
+                    if st.button("Préparer l’export CSV", key="prepare_secretary_export"):
+                        from src.tools.secretary import export_secretary_planning
+
+                        exported = export_secretary_planning(
+                            user,
+                            date_from=planning_result["date_from"],
+                            date_to=planning_result["date_to"],
+                            doctor_id=planning_result.get("doctor_id"),
+                            specialty=planning_result.get("specialty"),
+                            status=planning_result.get("status_filter", "all"),
+                        )
+                        if exported.get("ok"):
+                            st.session_state.secretary_planning_export = exported
+                        else:
+                            st.error(exported.get("error", "Export impossible."))
+                    export_result = st.session_state.get("secretary_planning_export")
+                    if export_result:
+                        st.download_button(
+                            "Télécharger le planning filtré (CSV)",
+                            data=export_result["csv"].encode("utf-8-sig"),
+                            file_name=export_result["filename"],
+                            mime="text/csv",
+                            key="download_secretary_planning",
+                            use_container_width=True,
+                        )
+
             pending_action = st.session_state.get("secretary_pending_action")
             if pending_action:
                 if pending_action["action"] == "book":
@@ -357,7 +384,33 @@ else:
                             else:
                                 st.info("Aucun rendez-vous pour ce patient.")
         with reminders_tab:
-            st.info("Les rappels et l'export seront disponibles dans une prochaine étape.")
+            from src.tools.secretary import get_secretary_reminders
+
+            st.subheader("Rendez-vous à rappeler demain")
+            st.caption("Aucun message n’est envoyé. Copiez le texte pour contacter le patient par votre canal habituel.")
+            if st.button("Actualiser la liste des rappels", key="refresh_secretary_reminders"):
+                st.session_state.secretary_reminders = get_secretary_reminders(user)
+            reminders_result = st.session_state.get("secretary_reminders")
+            if reminders_result:
+                if not reminders_result.get("ok"):
+                    st.error(reminders_result.get("error", "Impossible de charger les rappels."))
+                elif not reminders_result.get("items"):
+                    st.info(f"Aucun rendez-vous à rappeler le {french_date(reminders_result['date'])}.")
+                else:
+                    st.caption(f"{len(reminders_result['items'])} rendez-vous — {french_date(reminders_result['date'])}")
+                    for reminder in reminders_result["items"]:
+                        appointment_time = reminder["start_at"][11:16]
+                        with st.container(border=True):
+                            st.markdown(f"**{reminder['patient_name']}** — {reminder['phone']}")
+                            st.write(
+                                f"Rendez-vous à {appointment_time} avec {reminder['doctor_name']} "
+                                f"({reminder['specialty']})."
+                            )
+                            message = (
+                                f"Bonjour {reminder['patient_name']}, nous vous rappelons votre rendez-vous "
+                                f"demain à {appointment_time} avec {reminder['doctor_name']} à la Clinique Al Amal."
+                            )
+                            st.code(message, language=None)
     if "messages" not in st.session_state: st.session_state.messages = []
     chat_container = secretary_assistant_tab if secretary_assistant_tab is not None else nullcontext()
     with chat_container:
