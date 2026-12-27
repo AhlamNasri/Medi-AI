@@ -7,6 +7,12 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from src.agent.registry import FUNCTIONS, tools_for
+from src.agent.context import (
+    ensure_context,
+    resolve_simple_reference,
+    set_pending_detail,
+    update_from_tool,
+)
 from src.llm.client import LLMClient
 from src.security.permissions import allowed_tools
 from src.security.injection import wrap_untrusted
@@ -477,14 +483,24 @@ def _ecg_document_sections(names: tuple[str, ...]) -> dict[str, str] | None:
         return None
     return result
 
-def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
+def _run_agent_impl(
+    user: dict,
+    text: str,
+    llm: LLMClient | None = None,
+    stream_final: bool = False,
+    history: list[dict] | None = None,
+    context: dict | None = None,
+) -> dict:
     """Exécute une conversation courte et retourne éventuelles confirmations."""
+    structured_context = context is not None
+    context = ensure_context(context, user)
     safety = safety_response(text, user.get("role"))
     if safety:
         return {"ok": True, "answer": safety}
     record_request = re.search(r"\b(?:résume|résumer|résumé)\b.*\bdossier(?:\s+médical)?\b.*\bpatient\s*(?:(?:numéro|n°|id)\s*)?(\d+)\b", text, re.I)
     if record_request:
         payload = FUNCTIONS["summarize_record"](user, patient_id=int(record_request.group(1)))
+        update_from_tool(context, user, "summarize_record", {"patient_id": int(record_request.group(1))}, payload)
         if not payload.get("ok"):
             return _finish(payload.get("error", "Accès au dossier impossible."), stream_final)
         items = payload.get("items", [])
@@ -493,15 +509,115 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
     appointment = re.search(r"(?:rendez[- ]vous|rdv)\s*(?:numéro|n[°o]|id|#)?\s*(\d+)", text, re.I)
     if appointment and re.search(r"\b(annule|annuler|supprime|cancel)\b", text, re.I):
         from src.tools.appointments import request_change
-        return request_change(user, "cancel", int(appointment.group(1)))
+        payload = request_change(user, "cancel", int(appointment.group(1)))
+        update_from_tool(context, user, "cancel_appointment", {"appointment_id": int(appointment.group(1))}, payload)
+        return payload
     if appointment and re.search(r"\b(déplace|déplacer|reporte|reporter)\b", text, re.I):
         slot = re.search(r"(?:créneau|slot)\s*(?:numéro|n[°o]|id|#)?\s*(\d+)", text, re.I)
         if slot:
             from src.tools.appointments import request_change
-            return request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
+            payload = request_change(user, "reschedule", int(appointment.group(1)), int(slot.group(1)))
+            update_from_tool(context, user, "reschedule_appointment", {"appointment_id": int(appointment.group(1)), "new_slot_id": int(slot.group(1))}, payload)
+            return payload
+    reference = resolve_simple_reference(context, text) if structured_context else None
+    if reference:
+        if reference["status"] == "ambiguous":
+            return _finish(reference["message"], stream_final)
+        item = reference["item"]
+        kind = reference["kind"]
+        action = reference.get("action")
+        canonical = f"patient {item.get('patient_id', context.get('last_patient_id', 'inconnu'))}"
+        if kind == "availability":
+            canonical += f", créneau {item.get('slot_id')}"
+        elif kind == "appointments":
+            canonical += f", rendez-vous {item.get('appointment_id', item.get('id'))}"
+        resolved_safety = safety_response(f"{text}\n{canonical}", user.get("role"))
+        if resolved_safety:
+            return _finish(resolved_safety, stream_final)
+        if kind == "patients":
+            patient_name = item.get("patient_name")
+            if user.get("role") != "secretaire" or not patient_name:
+                return _finish("Je ne peux pas consulter les informations de ce patient avec votre rôle.", stream_final)
+            payload = FUNCTIONS["search_patients"](user, query=patient_name)
+            update_from_tool(context, user, "search_patients", {"query": patient_name}, payload)
+            return _finish(_format_patient_search(payload.get("items", [])) if payload.get("ok") else payload.get("error", "Recherche impossible."), stream_final)
+        if kind == "patient_reference":
+            patient_id = int(item["patient_id"])
+            if user.get("role") == "medecin":
+                payload = FUNCTIONS["summarize_record"](user, patient_id=patient_id)
+                update_from_tool(context, user, "summarize_record", {"patient_id": patient_id}, payload)
+                if not payload.get("ok"):
+                    return _finish(payload.get("error", "Accès au dossier impossible."), stream_final)
+                return _finish(_format_record_summary(patient_id, payload.get("items", [])), stream_final)
+            if user.get("role") == "secretaire" and context.get("last_patient_name"):
+                payload = FUNCTIONS["search_patients"](user, query=context["last_patient_name"])
+                update_from_tool(context, user, "search_patients", {"query": context["last_patient_name"]}, payload)
+                return _finish(_format_patient_search(payload.get("items", [])) if payload.get("ok") else payload.get("error", "Recherche impossible."), stream_final)
+            return _finish("Je peux reprendre vos propres rendez-vous ; précisez la demande souhaitée.", stream_final)
+        if kind == "appointments" and action in {"cancel", "reschedule"}:
+            from src.tools.appointments import request_change
+            appointment_id = item.get("appointment_id", item.get("id"))
+            if action == "reschedule":
+                return _finish("Quel créneau libre souhaitez-vous choisir pour ce déplacement ?", stream_final)
+            payload = request_change(user, "cancel", int(appointment_id))
+            if payload.get("ok"):
+                set_pending_detail(context, item, kind, action)
+            update_from_tool(context, user, "cancel_appointment", {"appointment_id": appointment_id}, payload)
+            return payload
+        if kind == "availability" and action == "book":
+            reason = _explicit_booking_reason(text, history)
+            if reason is None:
+                start_at = item.get("start_at") or ""
+                detail = f"le créneau n° {item.get('slot_id')}"
+                if start_at:
+                    detail += f" du {start_at[:10]} à {start_at[11:16]}"
+                return _finish(f"Le créneau désigné est {detail}. Quel est le motif du rendez-vous ?", stream_final)
+            patient_id = context.get("last_patient_id") if user.get("role") == "secretaire" else None
+            if user.get("role") == "secretaire" and patient_id is None:
+                return _finish("Quel patient souhaitez-vous associer à ce créneau ?", stream_final)
+            payload = FUNCTIONS["book_appointment"](
+                user,
+                slot_id=int(item["slot_id"]),
+                reason=reason,
+                **({"patient_id": patient_id} if patient_id is not None else {}),
+            )
+            update_from_tool(context, user, "book_appointment", {"slot_id": item["slot_id"], "patient_id": patient_id}, payload)
+            if not payload.get("ok"):
+                return _finish(payload.get("error", "La réservation a échoué."), stream_final)
+            return _finish(f"Rendez-vous réservé (ID {payload['appointment_id']}).", stream_final)
+        if kind == "availability" and action == "reschedule":
+            appointment = context.get("last_appointment")
+            if not appointment or not appointment.get("appointment_id"):
+                return _finish("Quel rendez-vous souhaitez-vous déplacer ?", stream_final)
+            from src.tools.appointments import request_change
+            payload = request_change(user, "reschedule", int(appointment["appointment_id"]), int(item["slot_id"]))
+            if payload.get("ok"):
+                set_pending_detail(context, appointment, "appointments", action, item)
+            update_from_tool(
+                context,
+                user,
+                "reschedule_appointment",
+                {"appointment_id": appointment["appointment_id"], "new_slot_id": item["slot_id"]},
+                payload,
+            )
+            return payload
+        start_at = item.get("start_at") or ""
+        if kind == "availability":
+            detail = f"créneau n° {item.get('slot_id')}"
+            if start_at:
+                detail += f" — {start_at[:10]} à {start_at[11:16]}"
+            return _finish(f"Le créneau désigné est {detail}.", stream_final)
+        if kind == "appointments":
+            detail = f"rendez-vous n° {item.get('appointment_id', item.get('id'))}"
+            if start_at:
+                detail += f" — {start_at[:10]} à {start_at[11:16]}"
+            if item.get("patient_name"):
+                detail += f" avec {item['patient_name']}"
+            return _finish(f"Le rendez-vous désigné est {detail}.", stream_final)
     if _is_availability_request(text):
         filters = _availability_filters_from_text(text)
         payload = FUNCTIONS["list_availability"](user, **filters)
+        update_from_tool(context, user, "list_availability", filters, payload)
         if not payload.get("ok"):
             return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
         daypart = _daypart_from_text(text)
@@ -509,20 +625,37 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
         if daypart:
             items = _filter_availability_daypart(items, daypart)
         return _finish(_format_availability(items, filters, daypart=daypart), stream_final)
-    availability_context = _last_availability_context(history)
+    availability_context = None
+    if structured_context and context.get("last_list", {}).get("kind") == "availability":
+        availability_context = (context.get("specialty"), context.get("date_from"), context.get("date_to"))
+    elif not structured_context:
+        previous = _last_availability_context(history)
+        if previous:
+            filters = _availability_filters_from_text(previous[0])
+            availability_context = (filters.get("specialty"), filters.get("date_from"), filters.get("date_to"))
     if availability_context:
-        selection_index = _selection_index(text)
-        if selection_index is not None:
-            return _handle_contextual_slot_selection(user, text, history or [], availability_context[1], stream_final)
+        if not structured_context:
+            selection_index = _selection_index(text)
+            if selection_index is not None:
+                previous = _last_availability_context(history)
+                if previous:
+                    return _handle_contextual_slot_selection(user, text, history or [], previous[1], stream_final)
         daypart = _daypart_from_text(text)
         if daypart and _is_daypart_followup(text):
-            filters = _availability_filters_from_text(availability_context[0])
+            filters = {
+                key: value for key, value in {
+                    "specialty": availability_context[0],
+                    "date_from": availability_context[1],
+                    "date_to": availability_context[2],
+                }.items() if value is not None
+            }
             payload = FUNCTIONS["list_availability"](user, **filters)
+            update_from_tool(context, user, "list_availability", filters, payload)
             if not payload.get("ok"):
                 return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
             items = _filter_availability_daypart(payload.get("items", []), daypart)
             return _finish(_format_availability(items, filters, daypart=daypart), stream_final)
-    if user.get("role") == "secretaire" and _is_patient_reference_followup(text):
+    if user.get("role") == "secretaire" and not structured_context and _is_patient_reference_followup(text):
         normalized = _normalize_intent_text(text)
         if re.search(r"\b(?:dossier|medical|maladie|diagnostic|traitement|compte rendu|antecedent\w*)\b", normalized):
             return _finish("L’accès aux dossiers médicaux et aux comptes rendus est réservé aux médecins.", stream_final)
@@ -538,6 +671,7 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
     appointment_list_request = re.search(r"\b(?:liste|affiche|montre|voir|consulte|consulter).{0,20}\b(?:mes\s+)?rendez-vous\b", text, re.I)
     if appointment_list_request:
         payload = FUNCTIONS["list_appointments"](user)
+        update_from_tool(context, user, "list_appointments", {}, payload)
         if not payload.get("ok"):
             return _finish(payload.get("error", "Impossible de lire les rendez-vous."), stream_final)
         items=payload.get("items", [])
@@ -662,6 +796,7 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
                         payload={"ok":False,"error":"Arguments d'outil invalides"}
                     except Exception:
                         payload={"ok":False,"error":"L'outil n'a pas pu traiter la demande"}
+                update_from_tool(context, user, name, args, payload)
                 elapsed=(time.perf_counter()-tool_start)*1000
                 log_tool(name, int(user["id"]), bool(payload.get("ok")), elapsed)
                 messages.append({"role":"tool","tool_name":name,"content":wrap_untrusted("resultat_outil",json.dumps(payload,ensure_ascii=False))})
@@ -694,13 +829,27 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
     return {"ok":False,"error":"Limite de cinq appels d'outils atteinte"}
 
 
-def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
+def run_agent(
+    user: dict,
+    text: str,
+    llm: LLMClient | None = None,
+    stream_final: bool = False,
+    history: list[dict] | None = None,
+    context: dict | None = None,
+) -> dict:
     """Trace chaque requête puis exécute la boucle de l'agent."""
     started = time.perf_counter()
     with start_run("agent-request"):
         result = None
         try:
-            result = _run_agent_impl(user, text, llm=llm, stream_final=stream_final, history=history)
+            result = _run_agent_impl(
+                user,
+                text,
+                llm=llm,
+                stream_final=stream_final,
+                history=history,
+                context=context,
+            )
             return result
         finally:
             answer = result.get("answer", "") if result else ""

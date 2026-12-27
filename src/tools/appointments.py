@@ -94,11 +94,11 @@ def list_appointments(user: dict) -> dict:
     """Liste les rendez-vous autorisés au rôle connecté."""
     with connect() as db:
         if user["role"] == "patient":
-            rows = db.execute("SELECT a.id,s.start_at,a.status,a.reason FROM appointments a JOIN slots s ON s.id=a.slot_id JOIN patients p ON p.id=a.patient_id WHERE p.user_id=? ORDER BY s.start_at", (user["id"],)).fetchall()
+            rows = db.execute("SELECT a.id,a.patient_id,s.id AS slot_id,s.start_at,a.status,a.reason FROM appointments a JOIN slots s ON s.id=a.slot_id JOIN patients p ON p.id=a.patient_id WHERE p.user_id=? ORDER BY s.start_at", (user["id"],)).fetchall()
         elif user["role"] == "secretaire":
-            rows = db.execute("SELECT a.id,s.start_at,a.status,a.reason,p.full_name FROM appointments a JOIN slots s ON s.id=a.slot_id JOIN patients p ON p.id=a.patient_id ORDER BY s.start_at").fetchall()
+            rows = db.execute("SELECT a.id,a.patient_id,s.id AS slot_id,s.start_at,a.status,a.reason,p.full_name FROM appointments a JOIN slots s ON s.id=a.slot_id JOIN patients p ON p.id=a.patient_id ORDER BY s.start_at").fetchall()
         elif user["role"] == "medecin":
-            rows = db.execute("SELECT a.id,s.start_at,a.status,a.reason,p.full_name FROM appointments a JOIN slots s ON s.id=a.slot_id JOIN patients p ON p.id=a.patient_id JOIN doctors d ON d.id=s.doctor_id WHERE d.user_id=? ORDER BY s.start_at", (user["id"],)).fetchall()
+            rows = db.execute("SELECT a.id,a.patient_id,s.id AS slot_id,s.start_at,a.status,a.reason,p.full_name FROM appointments a JOIN slots s ON s.id=a.slot_id JOIN patients p ON p.id=a.patient_id JOIN doctors d ON d.id=s.doctor_id WHERE d.user_id=? ORDER BY s.start_at", (user["id"],)).fetchall()
         else:
             return {"ok": False, "error": "Rôle inconnu"}
     return {"ok": True, "items": [dict(x) for x in rows]}

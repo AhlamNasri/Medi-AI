@@ -42,10 +42,17 @@ if "user" not in st.session_state:
                 user = authenticate(username, password)
                 if user:
                     st.session_state.user = user
+                    from src.agent.context import new_context
+                    st.session_state.dialogue_context = new_context(user)
+                    st.session_state.messages = []
                     st.rerun()
                 st.error("Identifiant ou mot de passe incorrect.")
 else:
     user = st.session_state.user
+    from src.agent.context import confirmation_summary, ensure_context, update_after_confirmation, update_from_tool
+    st.session_state.dialogue_context = ensure_context(
+        st.session_state.get("dialogue_context"), user
+    )
     role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
     examples = {
         "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?", "Montre mes rendez-vous"],
@@ -303,7 +310,8 @@ else:
                     detail = f"annuler le rendez-vous n° {pending_action['appointment_id']}"
                 else:
                     detail = f"déplacer le rendez-vous n° {pending_action['appointment_id']} vers le créneau n° {pending_action['new_slot_id']}"
-                st.warning(f"Confirmez-vous l’action : {detail} ?")
+                summary = confirmation_summary(st.session_state.dialogue_context, user, pending_action)
+                st.warning(f"Confirmez-vous l’action : {summary} ?")
                 confirm_col, decline_col = st.columns(2)
                 if confirm_col.button("Confirmer l’action", key="confirm_secretary_action"):
                     if pending_action["action"] == "book":
@@ -316,6 +324,7 @@ else:
                     else:
                         outcome = secretary_execute_change(user, pending_action)
                     if outcome.get("ok"):
+                        update_after_confirmation(st.session_state.dialogue_context, pending_action, outcome)
                         refreshed = get_secretary_planning(
                             user,
                             date_from=planning_result.get("date_from"),
@@ -348,6 +357,13 @@ else:
                 search_clicked = st.form_submit_button("Rechercher", use_container_width=True)
             if search_clicked:
                 st.session_state.secretary_patient_results = search_patients(user, patient_query)
+                update_from_tool(
+                    st.session_state.dialogue_context,
+                    user,
+                    "search_patients",
+                    {"query": patient_query},
+                    st.session_state.secretary_patient_results,
+                )
 
             search_result = st.session_state.get("secretary_patient_results")
             if search_result:
@@ -426,7 +442,13 @@ else:
             with st.chat_message("user"): st.markdown(prompt)
             with st.chat_message("assistant"):
                 with st.spinner("Medi AI réfléchit…"):
-                    result = run_agent(user, prompt, stream_final=True, history=previous_messages)
+                    result = run_agent(
+                        user,
+                        prompt,
+                        stream_final=True,
+                        history=previous_messages,
+                        context=st.session_state.dialogue_context,
+                    )
                     if result.get("stream"):
                         answer = st.write_stream(result["stream"])
                     else:
@@ -436,10 +458,12 @@ else:
                     if result.get("pending"):
                         st.session_state.pending_action = result["pending"]
         if st.session_state.get("pending_action"):
-            st.warning("Confirmez-vous cette modification de rendez-vous ?")
+            summary = confirmation_summary(st.session_state.dialogue_context, user, st.session_state.pending_action)
+            st.warning(f"Confirmez-vous cette modification : {summary} ?")
             col1, col2 = st.columns(2)
             if col1.button("Confirmer", key="confirm_change"):
                 outcome = execute_change(user, st.session_state.pending_action)
+                update_after_confirmation(st.session_state.dialogue_context, st.session_state.pending_action, outcome)
                 st.session_state.messages.append({"role":"assistant","content":outcome.get("message", outcome.get("error", "Action terminée"))})
                 del st.session_state.pending_action
                 st.rerun()
