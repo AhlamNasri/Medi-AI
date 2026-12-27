@@ -379,6 +379,32 @@ def _is_patient_search_request(text: str) -> bool:
     target = re.search(r"\b(?:patient\w*|telephone|numero|coordonnees)\b", normalized)
     return bool(search and target)
 
+def _is_patient_reference_followup(text: str) -> bool:
+    """Repère une demande d’information liée à un pronom de patient."""
+    normalized = _normalize_intent_text(text)
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    reference = re.search(r"\b(?:lui|elle|ce patient|cette patiente|son|sa|ses)\b", normalized)
+    request = re.search(
+        r"\b(?:info\w*|renseignement\w*|detail\w*|telephone|numero|coordonnees|"
+        r"rendez vous|rdv|dossier|compte rendu|antecedent\w*|parle\w*)\b",
+        normalized,
+    )
+    return bool(reference and request)
+
+def _last_patient_search_context(history: list[dict] | None) -> tuple[str | None, bool]:
+    """Lit uniquement le dernier résultat de recherche patient affiché."""
+    if not history or history[-1].get("role") != "assistant":
+        return None, False
+    content = history[-1].get("content", "")
+    if content.startswith("Plusieurs patients correspondent."):
+        return None, True
+    match = re.match(
+        r"^Patient\s*:\s*(?P<name>.+?)\s+—\s+téléphone\s+.+?\s+\(patient n°\s*\d+\)\.",
+        content,
+        re.IGNORECASE,
+    )
+    return (match.group("name"), False) if match else (None, False)
+
 def _is_explicit_slot_booking(text: str) -> bool:
     """Repère une demande de réservation qui nomme un créneau."""
     normalized = _normalize_intent_text(text)
@@ -496,6 +522,19 @@ def _run_agent_impl(user: dict, text: str, llm: LLMClient | None = None, stream_
                 return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
             items = _filter_availability_daypart(payload.get("items", []), daypart)
             return _finish(_format_availability(items, filters, daypart=daypart), stream_final)
+    if user.get("role") == "secretaire" and _is_patient_reference_followup(text):
+        normalized = _normalize_intent_text(text)
+        if re.search(r"\b(?:dossier|medical|maladie|diagnostic|traitement|compte rendu|antecedent\w*)\b", normalized):
+            return _finish("L’accès aux dossiers médicaux et aux comptes rendus est réservé aux médecins.", stream_final)
+        patient_name, ambiguous = _last_patient_search_context(history)
+        if ambiguous:
+            return _finish("Les derniers résultats contiennent plusieurs patients. Précisez son nom ou relancez la recherche avec son téléphone.", stream_final)
+        if not patient_name:
+            return _finish("Je n’ai pas de patient unique dans les derniers résultats. Recherchez son nom ou son téléphone.", stream_final)
+        payload = FUNCTIONS["search_patients"](user, query=patient_name)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de retrouver ce patient."), stream_final)
+        return _finish(_format_patient_search(payload.get("items", [])), stream_final)
     appointment_list_request = re.search(r"\b(?:liste|affiche|montre|voir|consulte|consulter).{0,20}\b(?:mes\s+)?rendez-vous\b", text, re.I)
     if appointment_list_request:
         payload = FUNCTIONS["list_appointments"](user)
