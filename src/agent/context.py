@@ -2,6 +2,9 @@
 import re
 import unicodedata
 
+MAX_HISTORY_MESSAGES = 6
+MAX_HISTORY_CHARS = 2800
+
 
 def new_context(user: dict) -> dict:
     """Crée un état de dialogue attaché à l’identité de session."""
@@ -344,7 +347,7 @@ def resolve_document_followup(context: dict, text: str) -> str | None:
     followup = match.group(1).strip()
     normalized = _normalized(followup)
     if not normalized or re.match(
-        r"^(?:comment|pourquoi|que|quand|où|ou|qui|est-ce|peux|peut|puis-je|je|nous)\b",
+        r"^(?:comment|pourquoi|que|quand|où|ou|qui|quel|quelle|quels|quelles|est-ce|peux|peut|puis-je|je|nous)\b",
         normalized,
     ):
         return None
@@ -357,3 +360,54 @@ def resolve_document_followup(context: dict, text: str) -> str | None:
     if not followup:
         return None
     return f"{previous.rstrip(' ?!.')} {followup}".strip()
+
+
+def bounded_history(history: list[dict] | None) -> list[dict]:
+    """Garde les tours récents dans un budget prudent avant un appel au LLM."""
+    valid = [
+        {"role": item["role"], "content": str(item.get("content", ""))}
+        for item in (history or [])
+        if item.get("role") in {"user", "assistant"}
+    ][-MAX_HISTORY_MESSAGES:]
+    selected: list[dict] = []
+    remaining = MAX_HISTORY_CHARS
+    for item in reversed(valid):
+        content = item["content"]
+        if remaining <= 0:
+            break
+        if len(content) > remaining:
+            content = content[-remaining:]
+        selected.append({"role": item["role"], "content": content})
+        remaining -= len(content)
+    return list(reversed(selected))
+
+
+def is_free_followup(text: str) -> bool:
+    """Repère une suite courte qui a besoin du sujet des tours précédents."""
+    normalized = _normalized(text)
+    words = normalized.split()
+    if len(words) < 2 or len(words) > 8:
+        return False
+    tail = re.sub(r"^(?:et|alors|sinon|dans ce cas|a ce sujet)\s+", "", normalized)
+    tail = re.sub(r"^(?:pour|en|concernant|au sujet de|cote)\s+", "", tail)
+    if re.match(r"^(?:comment|pourquoi|que|quand|ou|qui|quel|quelle|quels|quelles|peux|peut|je|nous)\b", tail):
+        return False
+    return bool(re.match(r"^(?:et|alors|sinon|dans ce cas|à ce sujet|a ce sujet)\b", normalized))
+
+
+def rewrite_uses_only_conversation_facts(rewritten: str, source: str) -> bool:
+    """Refuse une reformulation qui ajoute des termes de contenu absents."""
+    ignored = {
+        "avec", "alors", "ainsi", "aussi", "avez", "avoir", "cette", "comment", "dans",
+        "deux", "elle", "elles", "est", "etait", "faire", "fait", "faut", "mais", "meme",
+        "mon", "notre", "nous", "peut", "pour", "quand", "quelle", "quelles", "quel", "quels",
+        "question", "sont", "sur", "tres", "vous", "votre", "voudrais", "veux", "avec", "estce",
+    }
+
+    def content_roots(value: str) -> set[str]:
+        tokens = _normalized(value).split()
+        return {token[:5] if len(token) >= 6 else token for token in tokens if len(token) >= 4 and token not in ignored}
+
+    answer_roots = content_roots(rewritten)
+    source_roots = content_roots(source)
+    return bool(answer_roots) and answer_roots <= source_roots

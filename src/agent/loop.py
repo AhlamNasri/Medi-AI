@@ -8,9 +8,12 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from src.agent.registry import FUNCTIONS, tools_for
 from src.agent.context import (
+    bounded_history,
     ensure_context,
+    is_free_followup,
     resolve_document_followup,
     resolve_simple_reference,
+    rewrite_uses_only_conversation_facts,
     set_pending_detail,
     update_from_tool,
 )
@@ -117,6 +120,31 @@ def _format_record_summary(patient_id: int, items: list[dict]) -> str:
         content = re.sub(demo_prefix, "", item["content"]).strip()
         notes.append(f"- {_format_date(item['date'])} : {content}")
     return f"Synthèse du dossier fictif patient {patient_id} ({len(notes)} notes) :\n" + "\n".join(notes)
+
+
+def _rewrite_free_followup(llm, text: str, history: list[dict]) -> str | None:
+    """Réécrit une suite courte sans ajouter de fait absent des tours récents."""
+    if not history:
+        return None
+    conversation = [*history, {"role": "user", "content": text}]
+    source = "\n".join(item["content"] for item in conversation)
+    data = json.dumps(conversation, ensure_ascii=False)
+    prompt = (
+        "Réécris le dernier message comme une question autonome, en t'appuyant seulement sur la conversation fournie. "
+        "N'ajoute aucun nom, date, spécialité, motif, identifiant, fait ou intention absents de cette conversation. "
+        "Ne réponds pas à la question. Retourne uniquement la question réécrite.\n"
+        f"{wrap_untrusted('historique_conversation', data)}"
+    )
+    try:
+        result = llm.chat([{"role": "user", "content": prompt}], tools=[])
+        candidate = result.get("message", {}).get("content", "").strip().strip('"“”')
+    except Exception:
+        return None
+    if not candidate or len(candidate) > 300 or "?" not in candidate:
+        return None
+    if not rewrite_uses_only_conversation_facts(candidate, source):
+        return None
+    return candidate
 
 def _availability_filters_from_text(text: str, today: date | None = None) -> dict:
     """Construit les filtres de disponibilité uniquement depuis la demande."""
@@ -495,6 +523,7 @@ def _run_agent_impl(
     """Exécute une conversation courte et retourne éventuelles confirmations."""
     structured_context = context is not None
     context = ensure_context(context, user)
+    history = bounded_history(history)
     safety = safety_response(text, user.get("role"))
     if safety:
         return {"ok": True, "answer": safety}
@@ -615,6 +644,33 @@ def _run_agent_impl(
             if item.get("patient_name"):
                 detail += f" avec {item['patient_name']}"
             return _finish(f"Le rendez-vous désigné est {detail}.", stream_final)
+    if structured_context and context.get("last_list", {}).get("kind") == "availability":
+        daypart = _daypart_from_text(text)
+        if daypart and _is_daypart_followup(text):
+            filters = {
+                key: value for key, value in {
+                    "specialty": context.get("specialty"),
+                    "date_from": context.get("date_from"),
+                    "date_to": context.get("date_to"),
+                }.items() if value is not None
+            }
+            payload = FUNCTIONS["list_availability"](user, **filters)
+            update_from_tool(context, user, "list_availability", filters, payload)
+            if not payload.get("ok"):
+                return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
+            items = _filter_availability_daypart(payload.get("items", []), daypart)
+            return _finish(_format_availability(items, filters, daypart=daypart), stream_final)
+    if structured_context and is_free_followup(text) and resolve_document_followup(context, text) is None:
+        if not history:
+            return _finish("Je n’ai pas assez de contexte récent pour comprendre la suite. Pouvez-vous préciser ?", stream_final)
+        llm = llm or LLMClient()
+        resolved_text = _rewrite_free_followup(llm, text, history)
+        if not resolved_text:
+            return _finish("Je n’ai pas réussi à rattacher cette suite au contexte. Pouvez-vous préciser votre demande ?", stream_final)
+        resolved_safety = safety_response(resolved_text, user.get("role"))
+        if resolved_safety:
+            return _finish(resolved_safety, stream_final)
+        text = resolved_text
     if _is_availability_request(text):
         filters = _availability_filters_from_text(text)
         payload = FUNCTIONS["list_availability"](user, **filters)
