@@ -31,6 +31,8 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 st.markdown('<div class="banner"><h1>Medi AI</h1><p>Clinique Al Amal, votre assistant pour les rendez-vous et les informations.</p></div>', unsafe_allow_html=True)
+from src.ui.style import apply_style, skeleton
+apply_style()
 session_token = st.query_params.get("session", "")
 if "user" not in st.session_state and session_token:
     restored_user = get_session(session_token)
@@ -57,9 +59,9 @@ else:
     user = st.session_state.user
     role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
     examples = {
-        "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?", "Montre mes rendez-vous"],
-        "secretaire": ["Montre les rendez-vous", "Recherche le patient Amine Exemple", "Quels créneaux sont disponibles ?"],
-        "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous"],
+        "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?","Quels créneaux sont disponibles en médecine générale ?", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
+        "secretaire": ["Montre les rendez-vous", "Quels créneaux sont disponibles ?", "Quels sont les horaires du samedi ?"],
+        "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
     }
     with st.sidebar:
         st.subheader(f"Espace {role_labels.get(user['role'], 'clinique')}")
@@ -417,9 +419,14 @@ else:
         chat_col = secretary_assistant_tab
     elif user["role"] == "medecin":
         report_col, chat_col = st.columns([1, 1], gap="large")
+    elif user["role"] == "patient":
+        from src.ui.patient import render_patient
+        report_col = None
+        chat_col = render_patient(user)
     else:
         report_col = None
         chat_col = st.container()
+    
     with chat_col:
         if "messages" not in st.session_state: st.session_state.messages = []
         if not st.session_state.messages and "quick" not in st.session_state:
@@ -433,7 +440,7 @@ else:
             st.session_state.messages.append({"role":"user","content":prompt})
             with st.chat_message("user"): st.markdown(prompt)
             with st.chat_message("assistant"):
-                with st.spinner("Medi AI réfléchit…"):
+                with skeleton():
                     result = run_agent(user, prompt, stream_final=False, history=previous_messages)
                     answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
                     st.markdown(answer)
