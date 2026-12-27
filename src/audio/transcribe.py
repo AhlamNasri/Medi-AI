@@ -1,6 +1,8 @@
 """Transcription locale faster-whisper, CPU int8."""
 import os
+import re
 import tempfile
+import unicodedata
 from functools import lru_cache
 from time import perf_counter
 
@@ -17,6 +19,10 @@ VAD_PARAMETERS = {
     "speech_pad_ms": 200,
 }
 NO_SPEECH_MESSAGE = "Aucune parole exploitable n'a été détectée dans cet audio. Vérifiez le volume ou enregistrez à nouveau."
+KNOWN_HALLUCINATION_PHRASES = (
+    "sous titres realises par la communaute d amara org",
+    "merci d avoir regarde la video",
+)
 
 
 @lru_cache(maxsize=2)
@@ -46,6 +52,14 @@ def _is_unreliable_segment(segment) -> bool:
         and compression_ratio > 2.4
         and log_probability <= -1.0
     )
+
+
+def _contains_known_hallucination(text: str) -> bool:
+    """Repère des phrases de sous-titres fréquemment inventées par Whisper."""
+    normalized = unicodedata.normalize("NFKD", text.casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    return any(phrase in normalized for phrase in KNOWN_HALLUCINATION_PHRASES)
 
 
 def transcribe(data: bytes, model_name: str | None = None) -> str:
@@ -93,6 +107,11 @@ def transcribe(data: bytes, model_name: str | None = None) -> str:
             text = " ".join(segment.text.strip() for segment in accepted_segments).strip()
             if not text:
                 raise ValueError(NO_SPEECH_MESSAGE)
+            if _contains_known_hallucination(text):
+                raise ValueError(
+                    "Whisper a renvoyé une phrase de sous-titres souvent hallucinée. "
+                    "Ne l'enregistrez pas : réécoutez l'audio et corrigez ou saisissez le texte manuellement."
+                )
             log_event(
                 "whisper_transcription",
                 True,

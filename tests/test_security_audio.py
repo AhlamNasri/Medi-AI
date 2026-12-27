@@ -112,6 +112,25 @@ def test_segments_with_multiple_hallucination_signals_are_discarded(monkeypatch)
         transcribe_module.transcribe(b"speech-audio", model_name="segment-filter")
     transcribe_module._get_model.cache_clear()
 
+
+def test_known_subtitle_boilerplate_is_flagged(monkeypatch):
+    import src.audio.transcribe as transcribe_module
+
+    class FakeWhisper:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, *args, **kwargs):
+            return [SimpleNamespace(text="Sous-titres réalisés par la communauté d'Amara.org")], None
+
+    monkeypatch.setattr(transcribe_module, "decode_audio", lambda *args, **kwargs: np.ones(1600, dtype=np.float32))
+    monkeypatch.setattr(transcribe_module, "WhisperModel", FakeWhisper)
+    transcribe_module._get_model.cache_clear()
+    with pytest.raises(ValueError, match="phrase de sous-titres souvent hallucinée"):
+        transcribe_module.transcribe(b"shouting-audio", model_name="boilerplate-filter")
+    transcribe_module._get_model.cache_clear()
+
+
 def test_structure_report_retries_with_actual_validation_error():
     class CorrectionLLM:
         def __init__(self): self.prompts = []
