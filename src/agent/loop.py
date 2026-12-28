@@ -125,8 +125,21 @@ def _is_explicit_slot_booking(text: str) -> bool:
 def _is_booking_request(text: str) -> bool:
     """Repère une demande de réservation naturelle sans ID de créneau explicite."""
     normalized = _normalize_intent_text(text)
+    plain = re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+    # Exclut les demandes d'annulation ou de consultation de rendez-vous existants
+    if re.search(r"\bannul\w*\b", plain):
+        return False
+    if re.search(r"\bmes\s+(?:rendez[- ]vous|rendez vous|reserv|rdv)\b", plain):
+        return False
+    # Verbes d'intention de réservation
+    verbs = r"\b(?:reserv\w*|prend\w*|book\w*|prendre|veux|voudrais|souhait|besoin|rdv|rendez)\b"
+    # Objets de réservation
+    objects = r"\b(?:rendez[- ]vous|rendez vous|rdv)\b"
+    # Patterns : verbe + objet, ou objet avec date/heure
     return bool(
-        re.search(r"\b(?:reserv\w*|prend\w* (?:un? )?(?:rendez[- ]vous|rdv)|book\w*|prendre (?:un? )?(?:rendez[- ]vous|rdv))\b", normalized)
+        re.search(rf"{verbs}.*{objects}|{objects}.*{verbs}", plain)
+        or re.search(rf"{objects}.*\b(?:demain|aujourd|mardi|mercredi|jeudi|vendredi|samedi|dimanche|lundi|20\d{2}|\d{{1,2}}[/.-])\b", plain)
+        or re.search(r"\b(?:reserv\w*|prend\w*|book\w*)\b", plain)
     )
 
 
@@ -436,6 +449,195 @@ def _call_tool(
         return {"ok": False, "error": "L'outil est temporairement indisponible. Réessayez."}
 
 
+def _extract_reason_from_text(text: str) -> str | None:
+    """Extrait un motif de réservation depuis le texte utilisateur."""
+    normalized = _normalize_intent_text(text)
+    cleaned = re.sub(
+        r"\b(?:je veux |je vais |je voudrais |je souhaite |reserv\w*|prend\w*|book\w*|un? |une? |rendez[- ]vous|rdv|pour le|pour une? |un |une )\b",
+        " ",
+        normalized,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(
+        r"\s+(?:le|mardi|mercredi|jeudi|vendredi|samedi|dimanche|lundi|demain|aujourd|20\d{2}|\d{1,2}[/.-]).*$",
+        "",
+        cleaned,
+    )
+    return cleaned.strip() if cleaned.strip() else None
+
+
+def _finalize_guided_booking(user: dict, booking: dict, context: dict) -> dict:
+    """Affiche les créneaux disponibles pour une réservation guidée."""
+    filters: dict = {}
+    if booking.get("specialty"):
+        filters["specialty"] = booking["specialty"]
+    if booking.get("date"):
+        filters["date_from"] = booking["date"]
+        filters["date_to"] = booking["date"]
+
+    try:
+        payload = FUNCTIONS["list_availability"](user, **filters)
+    except Exception as exc:
+        return {"ok": False, "error": f"Impossible de chercher les créneaux : {exc}"}
+
+    update_from_tool(context, user, "list_availability", filters, payload)
+    if not payload.get("ok"):
+        return {"ok": False, "error": payload.get("error", "La recherche de créneaux a échoué.")}
+
+    items = payload.get("items", [])
+    if not items:
+        context["pending_booking"] = None
+        return {"ok": True, "answer": "Aucun créneau disponible pour ces critères."}
+
+    booking["items"] = items[:5]
+    booking["step"] = "confirm"
+    context["pending_booking"] = booking
+
+    lines = []
+    for i, item in enumerate(items[:5]):
+        moment = item.get("start_at", "")
+        try:
+            dt = datetime.fromisoformat(moment)
+            affiche = (
+                f"{i + 1}. {dt.day:02d}/{dt.month:02d}/{dt.year} à {dt:%H h %M} "
+                f"— {item.get('full_name', '')} ({item.get('specialty', '')})"
+            )
+        except Exception:
+            affiche = f"{i + 1}. {moment} — {item.get('full_name', '')}"
+        lines.append(affiche)
+
+    answer = "Voici les créneaux disponibles :\n" + "\n".join(lines) + "\n\nQuel numéro choisissez-vous ?"
+    return {"ok": True, "answer": answer}
+
+
+def _handle_guided_booking(
+    user: dict, text: str, context: dict, history: list[dict] | None
+) -> dict | None:
+    """Gère une réservation guidée étape par étape : spécialité → motif → date → créneaux."""
+    booking = context.get("pending_booking")
+    normalized = _normalize_intent_text(text)
+
+    # Nouvelle demande de réservation
+    if _is_booking_request(text) and not booking:
+        filters = _availability_filters_from_text(text)
+        specialty = filters.get("specialty")
+        date_val = filters.get("date_from")
+        reason = _explicit_booking_reason(text, history) or _extract_reason_from_text(text)
+
+        booking = {
+            "step": "specialty" if not specialty else "reason",
+            "specialty": specialty,
+            "date": date_val,
+            "reason": reason,
+        }
+        context["pending_booking"] = booking
+
+        if not specialty:
+            return {
+                "ok": True,
+                "answer": "Pour quelle spécialité souhaitez-vous prendre rendez-vous ? Cardiologie ou médecine générale ?",
+            }
+        if not reason:
+            return {"ok": True, "answer": "Quel est le motif de votre rendez-vous ?"}
+        if not date_val:
+            return {
+                "ok": True,
+                "answer": "Pour quelle date souhaitez-vous ce rendez-vous ? (ex: demain, mardi 29/12/2026)",
+            }
+        return _finalize_guided_booking(user, booking, context)
+
+    # Flux de réservation en cours
+    if booking:
+        step = booking.get("step")
+
+        if step == "specialty":
+            if re.search(r"\bcardiolog\w*\b", normalized):
+                booking["specialty"] = "cardiologie"
+            elif re.search(r"\bgeneralist\w*\b|\bmedecine generale\b", normalized):
+                booking["specialty"] = "médecine générale"
+            else:
+                return {
+                    "ok": True,
+                    "answer": "Je n'ai pas compris la spécialité. Cardiologie ou médecine générale ?",
+                }
+            booking["step"] = "reason"
+            context["pending_booking"] = booking
+            return {"ok": True, "answer": "Quel est le motif de votre rendez-vous ?"}
+
+        if step == "reason":
+            booking["reason"] = text.strip()
+            booking["step"] = "date"
+            context["pending_booking"] = booking
+            return {
+                "ok": True,
+                "answer": "Pour quelle date souhaitez-vous ce rendez-vous ? (ex: demain, mardi 29/12/2026)",
+            }
+
+        if step == "date":
+            filters = _availability_filters_from_text(text)
+            date_val = filters.get("date_from")
+            if not date_val:
+                return {
+                    "ok": True,
+                    "answer": "Je n'ai pas reconnu la date. Pouvez-vous la préciser ? (ex: demain, mardi 29/12/2026)",
+                }
+            booking["date"] = date_val
+            return _finalize_guided_booking(user, booking, context)
+
+        if step == "confirm":
+            selection = _selection_index(text)
+            if selection is None:
+                # Accepte un chiffre pur (1, 2, 3...) qui désigne le rang dans la liste affichée
+                m = re.search(r"\b([1-5])\b", normalized)
+                if m:
+                    idx = int(m.group(1)) - 1
+                    items = booking.get("items", [])
+                    if idx >= len(items):
+                        return {
+                            "ok": True,
+                            "answer": "Ce créneau n'existe pas dans la liste proposée.",
+                        }
+                    selected = items[idx]
+                else:
+                    m = re.search(r"\b(?:creneau|slot|n°|numero|id)\s*:?\s*(\d+)\b", normalized)
+                    if m:
+                        slot_id = int(m.group(1))
+                        items = booking.get("items", [])
+                        selected = next((i for i in items if i.get("id") == slot_id), None)
+                        if not selected:
+                            return {
+                                "ok": True,
+                                "answer": "Ce créneau n'existe pas dans la liste proposée.",
+                            }
+                    else:
+                        return {
+                            "ok": True,
+                            "answer": "Veuillez indiquer le numéro du créneau souhaité (ex: 1, 2, 3...).",
+                        }
+            else:
+                items = booking.get("items", [])
+                if selection >= len(items):
+                    context["pending_booking"] = None
+                    return {
+                        "ok": True,
+                        "answer": "Ce créneau n'existe pas dans la liste proposée.",
+                    }
+                selected = items[selection]
+
+            reason = booking.get("reason", "motif à préciser")
+            try:
+                result = _call_tool(user, "book_appointment", {"slot_id": selected["id"], "reason": reason}, text)
+            except Exception as exc:
+                return {"ok": False, "error": f"Erreur lors de la réservation : {exc}"}
+
+            context["pending_booking"] = None
+            if result.get("ok") and result.get("pending"):
+                return {"ok": True, "pending": result["pending"]}
+            return {"ok": True, "answer": result.get("error", "La réservation a échoué.")}
+
+    return None
+
+
 def _run_agent(
     user: dict,
     text: str,
@@ -456,6 +658,97 @@ def _run_agent(
     safety = safety_response(text, user.get("role"))
     if safety:
         return {"ok": True, "answer": safety}
+
+    # Détection directe d'annulation par numéro explicite (ex: "annule le rdv n°12" ou "annuler le rendez vous 3")
+    # Placée avant toute résolution de contexte pour éviter l'interception par resolve_simple_reference
+    normalized_text = _normalize_intent_text(text)
+    cancel_match = re.search(
+        r"\b(?:annul\w*|annuler|supprimer|retirer)\b.*\bn[°o]\s*:?\s*(\d+)\b",
+        normalized_text,
+    )
+    if not cancel_match:
+        # Fallback : numéro pur sans préfixe "n°" (ex: "annuler le rendez vous 3")
+        cancel_match = re.search(
+            r"\b(?:annul\w*|annuler|supprimer|retirer)\b.*\b(\d{1,4})\b",
+            normalized_text,
+        )
+    if cancel_match:
+        appointment_id = int(cancel_match.group(1))
+        if "cancel_appointment" not in allowed_tools(user.get("role", "")):
+            return {"ok": True, "answer": "L'annulation de rendez-vous n'est pas autorisée pour votre rôle."}
+        if user.get("role") == "patient":
+            from src.tools.appointments import list_appointments
+            appts = list_appointments(user)
+            if appts.get("ok"):
+                my_ids = [int(a["id"]) for a in appts.get("items", [])]
+                if appointment_id not in my_ids:
+                    return {"ok": True, "answer": "Ce rendez-vous n'existe pas ou ne vous appartient pas."}
+        try:
+            result = FUNCTIONS["cancel_appointment"](user, "cancel", appointment_id)
+        except Exception as exc:
+            return {"ok": False, "error": f"Erreur lors de l'annulation : {exc}"}
+        if result.get("ok") and result.get("pending"):
+            return {"ok": True, "pending": result["pending"]}
+        return {"ok": True, "answer": result.get("error", "L'annulation a échoué.")}
+
+    # Détection d'annulation par description (ex: "annuler rendez vous Le 29 décembre à 9h avec le docteur Leila Démo en cardiologie")
+    if re.search(r"\b(?:annul\w*|annuler|supprimer|retirer)\b", _normalize_intent_text(text)):
+        if "cancel_appointment" not in allowed_tools(user.get("role", "")):
+            return {"ok": True, "answer": "L'annulation de rendez-vous n'est pas autorisée pour votre rôle."}
+        if user.get("role") == "patient":
+            from src.tools.appointments import list_appointments
+            appts = list_appointments(user)
+            if not appts.get("ok"):
+                return {"ok": False, "error": appts.get("error", "Impossible de charger les rendez-vous.")}
+            items = appts.get("items", [])
+            text_lower = text.lower()
+            matches = []
+            for a in items:
+                if a.get("status") != "active":
+                    continue
+                match = True
+                # Vérifie la date (jour et mois)
+                start = a.get("start_at", "")
+                day_match = re.search(r"(\d{1,2})\s+(?:décembre|janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)", text_lower)
+                if day_match:
+                    day = int(day_match.group(1))
+                    start_dt = __import__("datetime").datetime.fromisoformat(start)
+                    if start_dt.day != day:
+                        match = False
+                # Vérifie l'heure
+                heure_match = re.search(r"(\d{1,2})h", text_lower)
+                if heure_match and match:
+                    heure = int(heure_match.group(1))
+                    start_dt = __import__("datetime").datetime.fromisoformat(start)
+                    if start_dt.hour != heure:
+                        match = False
+                # Vérifie le nom du docteur
+                doctor_name = a.get("doctor_name", "").lower()
+                if "leila" in text_lower and "leila" not in doctor_name:
+                    match = False
+                if "karim" in text_lower and "karim" not in doctor_name:
+                    match = False
+                # Vérifie la spécialité
+                specialty = a.get("specialty", "").lower()
+                if "cardiologie" in text_lower and "cardiologie" not in specialty:
+                    match = False
+                if "médecine generale" in text_lower and "médecine generale" not in specialty:
+                    match = False
+                if match:
+                    matches.append(a)
+            if len(matches) == 1:
+                appointment_id = int(matches[0]["id"])
+                try:
+                    result = FUNCTIONS["cancel_appointment"](user, "cancel", appointment_id)
+                except Exception as exc:
+                    return {"ok": False, "error": f"Erreur lors de l'annulation : {exc}"}
+                if result.get("ok") and result.get("pending"):
+                    return {"ok": True, "pending": result["pending"]}
+                return {"ok": True, "answer": result.get("error", "L'annulation a échoué.")}
+            elif len(matches) > 1:
+                return {"ok": True, "answer": "Plusieurs rendez-vous correspondent. Précisez lequel vous souhaitez annuler."}
+            else:
+                return {"ok": True, "answer": "Je n'ai pas trouvé de rendez-vous correspondant à votre description. Veuillez indiquer le numéro de rendez-vous (ex: n°12)."}
 
     if user.get("role") == "secretaire" and _is_patient_reference_followup(text):
         normalized = _normalize_intent_text(text)
@@ -554,6 +847,7 @@ def _run_agent(
         if (
             not _is_availability_request(text)
             and not _is_booking_request(text)
+            and not context.get("pending_booking")
             and not RECORD_REQUEST.search(text)
             and not re.search(r"\b(?:mes\s+)?rendez[- ]vous\b", text, re.I)
             and not SOCIAL_ONLY.fullmatch(text)
@@ -600,48 +894,43 @@ def _run_agent(
         items = _filter_availability_daypart(payload.get("items", []), daypart or "morning")
         return {"ok": True, "answer": _format_availability(items, filters, daypart)}
 
-    if _is_booking_request(text):
-        filters = _availability_filters_from_text(text)
-        reason = _explicit_booking_reason(text, history)
-        if not reason:
-            # Extrait le motif entre le verbe de réservation et la date/heure
-            normalized = _normalize_intent_text(text)
-            # Supprime le verbe et les articles, garde ce qui reste avant la date
-            cleaned = re.sub(
-                r"\b(?:je veux |je vais |je voudrais |je souhaite |reserv\w*|prend\w*|book\w*|un? |une? |rendez[- ]vous|rdv|pour le|pour une? )\b",
-                " ",
-                normalized,
-            )
-            cleaned = re.sub(r"\s+", " ", cleaned).strip()
-            # Supprime la date et ce qui suit
-            cleaned = re.sub(
-                r"\s+(?:le|mardi|mercredi|jeudi|vendredi|samedi|dimanche|lundi|demain|aujourd|20\d{2}|\d{1,2}[/.-]).*$",
-                "",
-                cleaned,
-            )
-            reason = cleaned.strip() if cleaned.strip() else None
-        if not reason:
-            return {"ok": True, "answer": "Quel motif souhaitez-vous indiquer pour ce rendez-vous ?"}
-        if "book_appointment" not in allowed_tools(user.get("role", "")):
-            return {"ok": True, "answer": "La réservation n'est pas autorisée pour votre rôle."}
+    plain_norm = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    if not (
+        re.search(r"\bannul\w*\b", plain_norm)
+        or re.search(r"\bmes\s+(?:rendez[- ]vous|rdv)\b", plain_norm)
+    ):
+        guided = _handle_guided_booking(user, text, context, history)
+        if guided is not None:
+            return guided
+
+    # Détection directe d'annulation par numéro explicite (ex: "annule le rdv n°12")
+    cancel_match = re.search(
+        r"\b(?:annul\w*|annuler|supprimer|retirer)\b.*\b(?:rendez[- ]vous|rdv)\b.*\bn[°o]\s*:?\s*(\d+)\b",
+        plain_norm,
+    )
+    if not cancel_match:
+        cancel_match = re.search(
+            r"\b(?:annul\w*|annuler|supprimer|retirer)\b.*\bn[°o]\s*:?\s*(\d+)\b",
+            plain_norm,
+        )
+    if cancel_match:
+        appointment_id = int(cancel_match.group(1))
+        if "cancel_appointment" not in allowed_tools(user.get("role", "")):
+            return {"ok": True, "answer": "L'annulation de rendez-vous n'est pas autorisée pour votre rôle."}
+        if user.get("role") == "patient":
+            from src.tools.appointments import list_appointments
+            appts = list_appointments(user)
+            if appts.get("ok"):
+                my_ids = [int(a["id"]) for a in appts.get("items", [])]
+                if appointment_id not in my_ids:
+                    return {"ok": True, "answer": "Ce rendez-vous n'existe pas ou ne vous appartient pas."}
         try:
-            payload = FUNCTIONS["list_availability"](user, **filters)
+            result = FUNCTIONS["cancel_appointment"](user, "cancel", appointment_id)
         except Exception as exc:
-            return {"ok": False, "error": f"Impossible de chercher les créneaux : {exc}"}
-        update_from_tool(context, user, "list_availability", filters, payload)
-        if not payload.get("ok"):
-            return {"ok": False, "error": payload.get("error", "La recherche de créneaux a échoué.")}
-        items = payload.get("items", [])
-        if not items:
-            return {"ok": True, "answer": "Aucun créneau disponible pour cette date."}
-        selected = items[0]
-        try:
-            result = _call_tool(user, "book_appointment", {"slot_id": selected["id"], "reason": reason}, text)
-        except Exception as exc:
-            return {"ok": False, "error": f"Erreur lors de la réservation : {exc}"}
+            return {"ok": False, "error": f"Erreur lors de l'annulation : {exc}"}
         if result.get("ok") and result.get("pending"):
             return {"ok": True, "pending": result["pending"]}
-        return {"ok": True, "answer": result.get("error", "La réservation a échoué.")}
+        return {"ok": True, "answer": result.get("error", "L'annulation a échoué.")}
 
     if _is_availability_request(text):
         filters = _availability_filters_from_text(text)
