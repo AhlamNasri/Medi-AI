@@ -80,11 +80,25 @@ def _answer_covers_supported_query_terms(query: str, answer: str, passages: list
     supported_query_terms = query_roots & evidence_roots
     return supported_query_terms <= answer_roots
 
-def _answer_from_passages(passages: list[dict]) -> str:
-    """Retourne les extraits eux-mêmes si le résumé n'est pas étayé."""
-    return "\n\n".join(
-        f"[{item['file']}, {item['section']}] {item['text'].strip()}" for item in passages
-    )
+def _answer_from_passages(passages: list[dict], query: str) -> str:
+    """Construit une réponse courte depuis les phrases utiles des passages."""
+    ranked: list[tuple[int, int, str]] = []
+    for passage_index, item in enumerate(passages):
+        sentences = re.split(r"(?<=[.!?])\s+|\n+", item["text"].strip())
+        for sentence in sentences:
+            cleaned = re.sub(r"^[-•*]\s*", "", sentence).strip()
+            score = _overlap(query, cleaned)
+            if cleaned and score:
+                ranked.append((score, passage_index, cleaned))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    answer_parts: list[str] = []
+    seen: set[str] = set()
+    for _, _, sentence in ranked:
+        key = re.sub(r"\W+", " ", sentence.casefold()).strip()
+        if key not in seen:
+            seen.add(key)
+            answer_parts.append(sentence)
+    return " ".join(answer_parts[:6])
 
 def search_documents(user: dict, query: str, retriever: Retriever | None = None, llm: LLMClient | None = None) -> dict:
     """Répond avec les seuls passages accessibles et des citations vérifiées."""
@@ -112,10 +126,18 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
         not _answer_is_grounded(answer, passages)
         or not _answer_covers_supported_query_terms(original_query, answer, passages)
     ):
-        answer = _answer_from_passages(passages)
+        answer = _answer_from_passages(passages, search_query)
     sources = list(dict.fromkeys(f"[{p['file']}, {p['section']}]" for p in passages))
     citation_line = "Sources : " + ", ".join(sources)
-    answer = re.sub(r"\[[^\[\]]+,\s*[^\[\]]+\]", lambda match: match.group(0) if match.group(0) in sources else "", answer)
-    if not any(source in answer for source in sources):
-        answer = f"{answer.rstrip()}\n\n{citation_line}"
+    answer = re.sub(r"[ \t]*\[[^\[\]\n]+,\s*[^\[\]\n]+\]", "", answer)
+    answer_lines = []
+    seen_lines: set[str] = set()
+    for line in answer.splitlines():
+        cleaned = re.sub(r"\s+", " ", line).strip()
+        key = cleaned.casefold()
+        if cleaned and key not in seen_lines and not re.match(r"^sources\s*:", cleaned, re.I):
+            seen_lines.add(key)
+            answer_lines.append(cleaned)
+    answer = "\n".join(answer_lines)
+    answer = f"{answer.rstrip()}\n\n{citation_line}" if answer.strip() else citation_line
     return {"ok": True, "answer": answer, "sources": sources}

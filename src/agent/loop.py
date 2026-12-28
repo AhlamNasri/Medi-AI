@@ -71,6 +71,9 @@ def _format_appointments(user: dict, items: list[dict]) -> str:
         details = []
         if role in {"medecin", "secretaire"} and item.get("full_name"):
             details.append(item["full_name"])
+        if role == "secretaire" and item.get("doctor_name"):
+            specialty = item.get("specialty")
+            details.append(item["doctor_name"] + (f" ({specialty})" if specialty else ""))
         if role in {"medecin", "secretaire"} and item.get("reason"):
             details.append(item["reason"])
         details.append(status)
@@ -383,6 +386,15 @@ def _finish(answer: str, stream_final: bool) -> dict:
         return {"ok": True, "stream": iter([word + (" " if i < len(words)-1 else "") for i,word in enumerate(words)])}
     return {"ok": True, "answer": answer}
 
+
+def _finish_document(result: dict, stream_final: bool) -> dict:
+    """Conserve les sources structurées pour l'affichage du chat."""
+    answer = result.get("answer", "Je ne sais pas d'après les documents de la clinique.")
+    finished = _finish(answer, stream_final)
+    finished["response_kind"] = "document"
+    finished["sources"] = result.get("sources", [])
+    return finished
+
 def _has_unrouted_action_intent(text: str) -> bool:
     """Repère les demandes d'action que les routes déterministes ne traitent pas."""
     normalized = _normalize_intent_text(text)
@@ -413,6 +425,31 @@ def _is_patient_search_request(text: str) -> bool:
     search = re.search(r"\b(?:recherch\w*|cherch\w*|trouv\w*|retrouv\w*|affich\w*|montre\w*|list\w*)\b", normalized)
     target = re.search(r"\b(?:patient\w*|telephone|numero|coordonnees)\b", normalized)
     return bool(search and target)
+
+
+def _is_appointment_count_request(text: str) -> bool:
+    """Repère une demande de comptage des rendez-vous d'une spécialité."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    asks_count = re.search(r"\b(?:combien|nombre)\b", normalized)
+    mentions_appointments = re.search(r"\b(?:rendez\s+vous|rdv)\b", normalized)
+    mentions_specialty = re.search(
+        r"\b(?:cardiolog\w*|generalist\w*|medecine generale)\b", normalized
+    )
+    asks_price = re.search(r"\b(?:cout|prix|tarif|combien coute)\b", normalized)
+    return bool(asks_count and mentions_appointments and mentions_specialty and not asks_price)
+
+
+def _is_appointment_list_request(text: str) -> bool:
+    """Repère les demandes de liste sans confondre une question de procédure."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    if re.match(r"^(?:comment|pourquoi|que faire pour)\b", normalized):
+        return False
+    asks_to_list = re.search(
+        r"\b(?:donne|donner|liste|affiche|montre|voir|vois|consulte|consulter)\b",
+        normalized,
+    )
+    mentions_appointments = re.search(r"\b(?:rendez\s+vous|rdv)\b", normalized)
+    return bool(asks_to_list and mentions_appointments)
 
 def _is_patient_reference_followup(text: str) -> bool:
     """Repère une demande d’information liée à un pronom de patient."""
@@ -725,8 +762,30 @@ def _run_agent_impl(
         if not payload.get("ok"):
             return _finish(payload.get("error", "Impossible de retrouver ce patient."), stream_final)
         return _finish(_format_patient_search(payload.get("items", [])), stream_final)
-    appointment_list_request = re.search(r"\b(?:liste|affiche|montre|voir|consulte|consulter).{0,20}\b(?:mes\s+)?rendez-vous\b", text, re.I)
-    if appointment_list_request:
+    if user.get("role") == "secretaire" and _is_appointment_count_request(text):
+        payload = FUNCTIONS["list_appointments"](user)
+        update_from_tool(context, user, "list_appointments", {}, payload)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de lire les rendez-vous."), stream_final)
+        normalized = _normalize_intent_text(text)
+        if "cardiolog" in normalized:
+            specialty = "cardiologie"
+            subject = "Le cardiologue"
+        else:
+            specialty = "medecine generale"
+            subject = "Le médecin généraliste"
+        items = [
+            item for item in payload.get("items", [])
+            if item.get("status") == "active"
+            and _normalize_intent_text(item.get("specialty", "")) == specialty
+        ]
+        if not items:
+            answer = f"{subject} n’a aucun rendez-vous actif."
+        else:
+            answer = f"{subject} a {len(items)} rendez-vous actifs."
+        return _finish(answer, stream_final)
+
+    if _is_appointment_list_request(text):
         payload = FUNCTIONS["list_appointments"](user)
         update_from_tool(context, user, "list_appointments", {}, payload)
         if not payload.get("ok"):
@@ -814,7 +873,7 @@ def _run_agent_impl(
             document_result,
         )
         if document_result.get("ok"):
-            return _finish(document_result.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
+            return _finish_document(document_result, stream_final)
     llm = llm or LLMClient()
     messages = [{"role":item["role"],"content":item["content"]} for item in (history or []) if item.get("role") in {"user","assistant"}]
     messages.append({"role":"user","content":text})
@@ -887,7 +946,7 @@ def _run_agent_impl(
                 if name == "book_appointment":
                     return _finish(f"Rendez-vous réservé (ID {payload['appointment_id']}).", stream_final)
                 if name == "search_documents":
-                    return _finish(payload.get("answer", "Je ne sais pas d'après les documents de la clinique."), stream_final)
+                    return _finish_document(payload, stream_final)
                 if name == "search_patients":
                     return _finish(_format_patient_search(payload.get("items", [])), stream_final)
             # confirmations returned directly; only the UI can execute them.

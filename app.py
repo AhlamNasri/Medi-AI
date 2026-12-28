@@ -1,9 +1,11 @@
 """Interface Streamlit de Medi AI."""
 from contextlib import nullcontext
+import re
 import streamlit as st
 from src.db.seed import seed
 from src.security.auth import authenticate
 from src.agent.loop import run_agent
+from src.agent.presentation import format_document_answer
 from src.tools.appointments import execute_change
 
 
@@ -89,6 +91,7 @@ def french_date(value):
     weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
     months = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
     return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year}"
+
 
 seed()
 st.set_page_config(page_title="Medi AI | Clinique Al Amal", page_icon="🩺", layout="centered")
@@ -676,7 +679,11 @@ else:
         if not st.session_state.messages and "quick" not in st.session_state:
             st.write("Bonjour 👋 Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
         for item in st.session_state.messages:
-            with st.chat_message(item["role"]): st.markdown(item["content"])
+            with st.chat_message(item["role"]):
+                content = item["content"]
+                if item["role"] == "assistant" and re.search(r"\[[^\[\]\n]+,\s*[^\[\]\n]+\]", content):
+                    content = format_document_answer(content)
+                st.markdown(content)
         typed = st.chat_input("Posez une question ou demandez un rendez-vous")
         prompt = st.session_state.pop("quick", None) or typed
         if prompt:
@@ -700,9 +707,16 @@ else:
                             context=st.session_state.dialogue_context,
                         )
                         if result.get("stream"):
-                            answer = st.write_stream(result["stream"])
+                            if result.get("response_kind") == "document":
+                                raw_answer = "".join(result["stream"])
+                                answer = format_document_answer(raw_answer, result.get("sources"))
+                                st.markdown(answer)
+                            else:
+                                answer = st.write_stream(result["stream"])
                         else:
                             answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
+                            if result.get("response_kind") == "document":
+                                answer = format_document_answer(answer, result.get("sources"))
                             st.markdown(answer)
                         assistant_saved = append_message(
                             user, st.session_state.current_conversation_id, "assistant", answer
