@@ -259,6 +259,9 @@ else:
                     if restore_col.button("Restaurer", key=f"restore_conversation_{conversation['id']}", use_container_width=True):
                         outcome = restore_conversation(user, conversation["id"])
                         if outcome.get("ok"):
+                            activated = activate_conversation(user, conversation["id"])
+                            if activated.get("ok") and user["role"] == "secretaire":
+                                st.session_state.secretary_page = "assistant"
                             st.rerun()
                         st.error(outcome.get("error", "Impossible de restaurer la conversation."))
                     if delete_col.button("Supprimer définitivement", key=f"request_delete_conversation_{conversation['id']}", use_container_width=True):
