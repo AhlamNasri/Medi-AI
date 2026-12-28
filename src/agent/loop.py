@@ -34,7 +34,7 @@ from src.security.safety import (
 
 MAX_AGENT_STEPS = 5
 SOCIAL_ONLY = re.compile(
-    r"\s*(?:bonjour|bonsoir|salut|coucou|merci(?: beaucoup)?|au revoir|"
+    r"\s*(?:bonjour|bonsoir|salut|coucou|hey|hi|hello|merci(?: beaucoup)?|au revoir|"
     r"bonne journée|bonne soirée|ça va|comment allez-vous)[.!?\s]*\s*",
     re.I,
 )
@@ -176,6 +176,80 @@ def _format_datetime(value: str) -> str:
         return str(value)
     return f"{_format_date(parsed.date().isoformat())} à {parsed:%H h %M}"
 
+def _finish(answer: str, stream_final: bool) -> dict:
+    """Retourne une réponse prête pour l'affichage."""
+    return {"ok": True, "answer": answer}
+
+
+def _format_appointments(user: dict, items: list[dict]) -> str:
+    """Présente les rendez-vous selon le rôle connecté."""
+    if not items:
+        return "Aucun rendez-vous trouvé."
+    role = user.get("role")
+    heading = "Votre agenda :" if role == "medecin" else "Rendez-vous de la clinique :" if role == "secretaire" else "Vos rendez-vous :"
+    lines = []
+    for item in items:
+        status = "confirmé" if item["status"] == "active" else "annulé" if item["status"] == "cancelled" else item["status"]
+        details = []
+        if role in {"medecin", "secretaire"} and item.get("full_name"):
+            details.append(item["full_name"])
+        if role == "secretaire" and item.get("doctor_name"):
+            specialty = item.get("specialty")
+            details.append(item["doctor_name"] + (f" ({specialty})" if specialty else ""))
+        if role in {"medecin", "secretaire"} and item.get("reason"):
+            details.append(item["reason"])
+        details.append(status)
+        lines.append(f"- {_format_datetime(item['start_at'])} — {', '.join(details)} (RDV n° {item['id']})")
+    return heading + "\n" + "\n".join(lines)
+
+def _is_appointment_count_request(text: str) -> bool:
+    """Repère une demande de comptage des rendez-vous d'une spécialité."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    asks_count = re.search(r"\b(?:combien|nombre)\b", normalized)
+    mentions_appointments = re.search(r"\b(?:rendez\s+vous|rdv)\b", normalized)
+    mentions_specialty = re.search(
+        r"\b(?:cardiolog\w*|generalist\w*|medecine generale)\b", normalized
+    )
+    asks_price = re.search(r"\b(?:cout|prix|tarif|combien coute)\b", normalized)
+    return bool(asks_count and mentions_appointments and mentions_specialty and not asks_price)
+
+
+def _requested_appointment_specialty(text: str) -> tuple[str, str] | None:
+    """Retourne la spécialité explicitement demandée dans une question de RDV."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    if re.search(r"\bcardiolog\w*\b", normalized):
+        return "cardiologie", "cardiologie"
+    if re.search(r"\b(?:generalist\w*|medecine generale)\b", normalized):
+        return "medecine generale", "médecine générale"
+    return None
+
+
+def _is_patient_appointments_by_specialty_request(text: str) -> bool:
+    """Repère une question « qui sont les patients » liée à une spécialité."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    asks_who = re.search(r"\b(?:qui|quel|quels|quelle|quelles)\b", normalized)
+    mentions_patients = re.search(r"\bpatients?\b", normalized)
+    mentions_appointments = re.search(r"\b(?:rendez\s+vous|rdv)\b", normalized)
+    return bool(
+        asks_who
+        and mentions_patients
+        and mentions_appointments
+        and _requested_appointment_specialty(text)
+    )
+
+
+def _is_appointment_list_request(text: str) -> bool:
+    """Repère les demandes de liste sans confondre une question de procédure."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    if re.match(r"^(?:comment|pourquoi|que faire pour)\b", normalized):
+        return False
+    asks_to_list = re.search(
+        r"\b(?:donne|donner|liste|affiche|montre|voir|vois|consulte|consulter)\b",
+        normalized,
+    )
+    mentions_appointments = re.search(r"\b(?:rendez\s+vous|rdv)\b", normalized)
+    return bool(asks_to_list and mentions_appointments)
+
 
 def _format_patient_search(items: list[dict], role: str) -> str:
     """Présente les patients sans exposer les champs hors du rôle connecté."""
@@ -212,12 +286,135 @@ def _format_patient_search(items: list[dict], role: str) -> str:
     return "\n".join(lines)
 
 
+def _is_doctor_patient_list_request(text: str) -> bool:
+    """Repère une demande claire des patients visibles dans l'agenda médecin."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    return bool(
+        re.match(r"^(?:quels? sont|qui sont|liste|montre|affiche)\b", plain)
+        and re.search(r"\bmes patients\b", plain)
+    )
+
+
+def _is_doctor_agenda_request(text: str) -> bool:
+    """Repère une demande de consultation de l'agenda du médecin."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    return bool(
+        re.match(r"^(?:montre|affiche|liste|quels? sont)", plain)
+        and re.search(r"\b(?:mes rendez vous|mon agenda|mes consultations)\b", plain)
+    )
+
+
+def _explicit_record_patient_id(text: str) -> int | None:
+    """Extrait l'identifiant d'un patient demandé explicitement par un médecin."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    match = re.search(
+        r"\b(?:dossier|resume|resumer)\b.*\bpatient\s+(?:numero\s+|n\s*)?(\d+)\b",
+        plain,
+    )
+    return int(match.group(1)) if match else None
+
+
+def _explicit_patient_search_query(text: str) -> str | None:
+    """Extrait le nom ou l'identifiant d'une recherche patient explicite."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    match = re.match(
+        r"^(?:recherche|cherche|trouve|retrouve)\s+(?:le\s+)?patient(?:e)?\s+(?:numero\s+|n\s+)?(.+)$",
+        plain,
+    )
+    return match.group(1).strip() if match else None
+
+
+def _format_doctor_patient_list(appointments: list[dict]) -> str:
+    """Liste les patients ayant un rendez-vous actif dans l'agenda du médecin."""
+    patients = {
+        int(item["patient_id"]): item["full_name"]
+        for item in appointments
+        if item.get("status") == "active" and item.get("patient_id") and item.get("full_name")
+    }
+    if not patients:
+        return "Aucun patient n'a de rendez-vous actif dans votre agenda."
+    lines = [f"- {name} (patient n° {patient_id})" for patient_id, name in sorted(patients.items(), key=lambda pair: pair[1].casefold())]
+    return "Patients ayant un rendez-vous actif dans votre agenda :\n" + "\n".join(lines)
+
+
+def _format_record_entry(item: dict) -> list[str]:
+    """Formate une note ou un compte rendu sans ajouter de faits cliniques."""
+    date_label = _format_date(item["date"])
+    content = str(item.get("content", ""))
+    report_prefix = "Compte rendu — Motif : "
+    exams_marker = "; Examens : "
+    if item.get("kind") != "compte_rendu" or not content.startswith(report_prefix):
+        return [f"- {date_label} : {content}"]
+
+    try:
+        motif, exam_payload = content[len(report_prefix):].split(exams_marker, 1)
+        exam_payload = exam_payload.lstrip()
+        exams, consumed = json.JSONDecoder().raw_decode(exam_payload)
+        suffix = exam_payload[consumed:]
+        follow_up_marker = "; Suivi : "
+        if not suffix.startswith(follow_up_marker):
+            return [f"- {date_label} : {content}"]
+        follow_up = suffix[len(follow_up_marker):].strip()
+        if not isinstance(exams, list):
+            return [f"- {date_label} : {content}"]
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return [f"- {date_label} : {content}"]
+
+    lines = [f"- {date_label} — Compte rendu", f"  - Motif : {motif.strip()}"]
+    if exams:
+        lines.append("  - Examens :")
+        for exam in exams:
+            if not isinstance(exam, dict):
+                continue
+            name = str(exam.get("nom") or "Examen")
+            result = exam.get("resultat")
+            detail = f" : {result}" if result else ""
+            lines.append(f"    - {name}{detail}")
+    else:
+        lines.append("  - Examens : aucun renseigné")
+    lines.append(f"  - Suivi : {follow_up or 'non renseigné'}")
+    return lines
+
+
 def _format_record_summary(patient_id: int, items: list[dict]) -> str:
-    """Présente les notes du dossier sans ajouter de faits cliniques."""
+    """Présente les notes et comptes rendus dans un format lisible."""
     if not items:
         return "Aucune note trouvée dans ce dossier."
-    notes = [f"- {_format_date(item['date'])} : {item['content']}" for item in items]
-    return f"Synthèse du dossier patient {patient_id} ({len(notes)} notes) :\n" + "\n".join(notes)
+    entries = [line for item in items for line in _format_record_entry(item)]
+    note_count = sum(item.get("kind", "note") == "note" for item in items)
+    report_count = len(items) - note_count
+    counts = f"{note_count} note{'s' if note_count != 1 else ''}"
+    if report_count:
+        counts += f" et {report_count} compte rendu{'s' if report_count != 1 else ''}"
+    return (
+        f"Synthèse du dossier fictif patient {patient_id} ({counts}) "
+        "— détails du plus récent au plus ancien :\n"
+        + "\n".join(entries)
+    )
+
+
+def _format_doctor_agenda(items: list[dict]) -> str:
+    """Présente les rendez-vous actifs à venir du médecin."""
+    now = datetime.now()
+    upcoming = []
+    for item in items:
+        if item.get("status") != "active":
+            continue
+        try:
+            if datetime.fromisoformat(item["start_at"].replace("Z", "+00:00")).replace(tzinfo=None) <= now:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        upcoming.append(item)
+    if not upcoming:
+        return "Vous n’avez aucun rendez-vous actif à venir."
+    lines = ["Vos prochains rendez-vous :"]
+    for item in upcoming:
+        lines.append(
+            f"- {_format_datetime(item['start_at'])} — {item.get('full_name', 'Patient')} "
+            f"({item.get('reason') or 'motif non précisé'}), RDV n° {item['id']}"
+        )
+    return "\n".join(lines)
 
 
 def _rewrite_free_followup(llm, text: str, history: list[dict]) -> str | None:
@@ -830,7 +1027,9 @@ def _run_agent(
                     return {"ok": True, "answer": f"Le créneau désigné est le créneau n° {slot_id} du {item.get('start_at', '')[0:10]} à {item.get('start_at', '')[11:16]}. Quel est le motif du rendez-vous ?"}
                 payload = FUNCTIONS["book_appointment"](user, slot_id=slot_id, reason=reason)
                 update_from_tool(context, user, "book_appointment", {"slot_id": slot_id, "reason": reason}, payload)
-                return {"ok": True, "answer": f"Rendez-vous réservé (ID {payload['appointment_id']})."} if payload.get("ok") else {"ok": False, "error": payload.get("error", "La réservation a échoué.")}
+                if payload.get("pending"):
+                    return {"ok": True, "pending": payload["pending"]}
+                return {"ok": False, "error": payload.get("error", "La réservation a échoué.")}
 
         if context.get("last_list", {}).get("kind") == "availability" and _is_daypart_followup(text):
             filters = {
@@ -888,9 +1087,9 @@ def _run_agent(
         if "book_appointment" not in allowed_tools(user.get("role", "")):
             return {"ok": True, "answer": "La réservation n'est pas autorisée pour votre rôle."}
         payload = _call_tool(user, "book_appointment", {"slot_id": selected["slot_id"], "reason": reason}, text)
-        if payload.get("ok"):
-            return {"ok": True, "answer": f"Rendez-vous réservé (ID {payload['appointment_id']})."}
-        return {"ok": True, "answer": payload.get("error", "La réservation a échoué.")}
+        if payload.get("pending"):
+            return {"ok": True, "pending": payload["pending"]}
+        return {"ok": False, "error": payload.get("error", "La réservation a échoué.")}
 
     if _is_daypart_followup(text) and availability_context:
         query = availability_context[0]

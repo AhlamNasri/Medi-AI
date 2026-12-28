@@ -35,7 +35,7 @@ def tools_for(user: dict) -> list[dict]:
         )
     elif user.get("role") == "medecin":
         specs["search_patients"]["description"] = (
-            "Rechercher l'identité d'un patient pour ouvrir son dossier; "
+            "Rechercher un patient par son nom ou son identifiant exact pour ouvrir son dossier; "
             "ne retourne pas de téléphone ni de rendez-vous."
         )
     return [{"type":"function","function":{"name":n,**specs[n]}} for n in allowed_tools(user["role"])]

@@ -1,8 +1,10 @@
 """Interface Streamlit de Medi AI."""
+import re
 import streamlit as st
 from src.db.seed import seed
 from src.security.auth import authenticate
 from src.agent.loop import run_agent
+from src.agent.presentation import format_document_answer
 from src.tools.appointments import execute_change
 from src.security.sessions import create_session, get_session, revoke_session
 
@@ -79,6 +81,11 @@ def leave_conversation_if_active(conversation_id):
     st.session_state.secretary_pending_action = None
 
 
+def queue_quick_question(question):
+    """Place une question fréquente dans la conversation active."""
+    st.session_state.quick = question
+
+
 def french_date(value):
     """Formate une date ISO en français sans dépendre de la locale système."""
     from datetime import datetime
@@ -87,6 +94,7 @@ def french_date(value):
     weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
     months = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
     return f"{weekdays[parsed.weekday()]} {parsed.day} {months[parsed.month - 1]} {parsed.year}"
+
 
 seed()
 st.set_page_config(page_title="Medi AI | Clinique Al Amal", layout="wide")
@@ -135,6 +143,8 @@ else:
         archive_conversation, delete_conversation_permanently, empty_trash,
         list_conversations, restore_conversation, trash_conversation, unarchive_conversation,
     )
+    if user["role"] == "secretaire":
+        st.session_state.setdefault("secretary_page", "workspace")
     if (
         st.session_state.get("conversation_owner_id") != user["id"]
         or st.session_state.get("current_conversation_id") is None
@@ -157,139 +167,170 @@ else:
         "secretaire": ["Montre les rendez-vous", "Quels créneaux sont disponibles ?", "Quels sont les horaires du samedi ?"],
         "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
     }
-    with st.sidebar:
-        st.subheader(f"Espace {role_labels.get(user['role'], 'clinique')}")
-        st.caption(f"Connecté en tant que {user['username']}")
-        st.write("Questions fréquentes")
-        for question in examples.get(user["role"], []):
-            st.button(question, key=f"q_{question}", use_container_width=True,
-                      on_click=st.session_state.__setitem__, args=("quick", question))
-        st.divider()
-        st.subheader("Conversations")
-        if st.button("Nouvelle conversation", key="new_conversation", use_container_width=True):
-            created = start_conversation(user)
-            if created.get("ok"):
+    if user["role"] == "secretaire":
+        st.session_state.setdefault("secretary_page", "workspace")
+    is_secretary_workspace = (
+        user["role"] == "secretaire"
+        and st.session_state.get("secretary_page", "workspace") == "workspace"
+    )
+    if is_secretary_workspace:
+        with st.sidebar:
+            st.subheader("Espace Secrétaire")
+            st.caption(f"Connecté en tant que {user['username']}")
+            if st.button("Se déconnecter", key="workspace_logout", use_container_width=True):
+                revoke_session(st.query_params.get("session", ""))
+                st.query_params.clear()
+                st.session_state.clear()
                 st.rerun()
-            st.error(created.get("error", "Impossible de créer la conversation."))
-        search_text = st.text_input(
-            "Rechercher une conversation", key=f"conversation_search_{user['id']}",
-            placeholder="Titre ou texte d’un message",
-        )
-        conversation_list = list_conversations(user, section="active", query=search_text)
-        if not conversation_list.get("ok"):
-            st.error(conversation_list.get("error", "Impossible de charger les conversations."))
-        elif not conversation_list.get("items"):
-            st.caption("Aucune conversation trouvée.")
-        else:
-            for conversation in conversation_list["items"]:
-                updated = conversation["updated_at"]
-                if st.button(
-                    conversation["title"], key=f"open_conversation_{conversation['id']}",
-                    use_container_width=True,
-                    type="primary" if conversation["id"] == st.session_state.current_conversation_id else "secondary",
-                ):
-                    opened = activate_conversation(user, conversation["id"])
-                    if opened.get("ok"):
-                        st.rerun()
-                    st.error(opened.get("error", "Impossible d’ouvrir cette conversation."))
-                st.caption(f"{french_date(updated[:10])} · {updated[11:16]}")
-                archive_col, trash_col = st.columns(2)
-                if archive_col.button("Archiver", key=f"archive_conversation_{conversation['id']}", use_container_width=True):
-                    outcome = archive_conversation(user, conversation["id"])
-                    if outcome.get("ok"):
-                        leave_conversation_if_active(conversation["id"])
-                        st.rerun()
-                    st.error(outcome.get("error", "Impossible d’archiver la conversation."))
-                if trash_col.button("Supprimer", key=f"trash_conversation_{conversation['id']}", use_container_width=True):
-                    outcome = trash_conversation(user, conversation["id"])
-                    if outcome.get("ok"):
-                        leave_conversation_if_active(conversation["id"])
-                        st.rerun()
-                    st.error(outcome.get("error", "Impossible de déplacer la conversation dans la corbeille."))
-
-        with st.expander("Archives"):
-            archived = list_conversations(user, section="archive", query=search_text)
-            if not archived.get("ok"):
-                st.error(archived.get("error", "Impossible de charger les archives."))
-            elif not archived.get("items"):
-                st.caption("Aucune conversation archivée.")
+    else:
+        with st.sidebar:
+            if user["role"] == "secretaire" and st.session_state.get("secretary_page") == "assistant":
+                if st.button("← Espace secrétaire", key="back_to_secretary", use_container_width=True):
+                    st.session_state.secretary_page = "workspace"
+                    st.rerun()
+            st.subheader(f"Espace {role_labels.get(user['role'], 'clinique')}")
+            st.caption(f"Connecté en tant que {user['username']}")
+            if user["role"] != "medecin" and user["role"] != "secretaire":
+                st.write("Questions fréquentes")
+                for question in examples.get(user["role"], []):
+                    st.button(question, key=f"q_{question}", use_container_width=True,
+                              on_click=st.session_state.__setitem__, args=("quick", question))
+            st.divider()
+            st.subheader("Conversations")
+            if st.button("Nouvelle conversation", key="new_conversation", use_container_width=True):
+                created = start_conversation(user)
+                if created.get("ok"):
+                    st.rerun()
+                st.error(created.get("error", "Impossible de créer la conversation."))
+            search_text = ""
+            if user["role"] != "secretaire":
+                search_text = st.text_input(
+                    "Rechercher une conversation", key=f"conversation_search_{user['id']}",
+                    placeholder="Titre ou texte d’un message",
+                )
+            conversation_list = list_conversations(user, section="active", query=search_text)
+            if not conversation_list.get("ok"):
+                st.error(conversation_list.get("error", "Impossible de charger les conversations."))
+            elif not conversation_list.get("items"):
+                st.caption("Aucune conversation trouvée.")
             else:
-                for conversation in archived["items"]:
-                    if st.button(conversation["title"], key=f"open_archived_conversation_{conversation['id']}", use_container_width=True):
-                        outcome = unarchive_conversation(user, conversation["id"])
-                        if outcome.get("ok") and activate_conversation(user, conversation["id"]).get("ok"):
+                for conversation in conversation_list["items"]:
+                    if user["role"] == "secretaire" and not conversation.get("message_count", 0):
+                        continue
+                    updated = conversation["updated_at"]
+                    if st.button(
+                        conversation["title"], key=f"open_conversation_{conversation['id']}",
+                        use_container_width=True,
+                        type="primary" if conversation["id"] == st.session_state.current_conversation_id else "secondary",
+                    ):
+                        opened = activate_conversation(user, conversation["id"])
+                        if opened.get("ok"):
                             st.rerun()
-                        st.error(outcome.get("error", "Impossible de rouvrir cette conversation."))
-                    st.caption(f"Archivée le {french_date(conversation['archived_at'][:10])}")
-                    unarchive_col, archived_trash_col = st.columns(2)
-                    if unarchive_col.button("Désarchiver", key=f"unarchive_conversation_{conversation['id']}", use_container_width=True):
-                        outcome = unarchive_conversation(user, conversation["id"])
+                        st.error(opened.get("error", "Impossible d’ouvrir cette conversation."))
+                    st.caption(f"{french_date(updated[:10])} · {updated[11:16]}")
+                    archive_col, trash_col = st.columns(2)
+                    if archive_col.button("Archiver", key=f"archive_conversation_{conversation['id']}", use_container_width=True):
+                        outcome = archive_conversation(user, conversation["id"])
                         if outcome.get("ok"):
+                            leave_conversation_if_active(conversation["id"])
                             st.rerun()
-                        st.error(outcome.get("error", "Impossible de désarchiver la conversation."))
-                    if archived_trash_col.button("Supprimer", key=f"trash_archived_conversation_{conversation['id']}", use_container_width=True):
+                        st.error(outcome.get("error", "Impossible d’archiver la conversation."))
+                    if trash_col.button("Supprimer", key=f"trash_conversation_{conversation['id']}", use_container_width=True):
                         outcome = trash_conversation(user, conversation["id"])
                         if outcome.get("ok"):
                             leave_conversation_if_active(conversation["id"])
                             st.rerun()
                         st.error(outcome.get("error", "Impossible de déplacer la conversation dans la corbeille."))
 
-        with st.expander("Corbeille"):
-            trashed = list_conversations(user, section="trash", query=search_text)
-            if not trashed.get("ok"):
-                st.error(trashed.get("error", "Impossible de charger la corbeille."))
-            elif not trashed.get("items"):
-                st.caption("La corbeille est vide.")
-            else:
-                for conversation in trashed["items"]:
-                    st.caption(conversation["title"])
-                    restore_col, delete_col = st.columns(2)
-                    if restore_col.button("Restaurer", key=f"restore_conversation_{conversation['id']}", use_container_width=True):
-                        outcome = restore_conversation(user, conversation["id"])
-                        if outcome.get("ok"):
-                            st.rerun()
-                        st.error(outcome.get("error", "Impossible de restaurer la conversation."))
-                    if delete_col.button("Supprimer définitivement", key=f"request_delete_conversation_{conversation['id']}", use_container_width=True):
-                        st.session_state.conversation_pending_delete = {"kind": "one", "id": conversation["id"]}
-                        st.rerun()
-            if st.button("Vider la corbeille", key="request_empty_trash", use_container_width=True):
-                st.session_state.conversation_pending_delete = {"kind": "all"}
-                st.rerun()
+            with st.expander("Archives"):
+                archived = list_conversations(user, section="archive", query=search_text)
+                if not archived.get("ok"):
+                    st.error(archived.get("error", "Impossible de charger les archives."))
+                elif not archived.get("items"):
+                    st.caption("Aucune conversation archivée.")
+                else:
+                    for conversation in archived["items"]:
+                        if st.button(conversation["title"], key=f"open_archived_conversation_{conversation['id']}", use_container_width=True):
+                            outcome = unarchive_conversation(user, conversation["id"])
+                            if outcome.get("ok") and activate_conversation(user, conversation["id"]).get("ok"):
+                                st.rerun()
+                            st.error(outcome.get("error", "Impossible de rouvrir cette conversation."))
+                        st.caption(f"Archivée le {french_date(conversation['archived_at'][:10])}")
+                        unarchive_col, archived_trash_col = st.columns(2)
+                        if unarchive_col.button("Désarchiver", key=f"unarchive_conversation_{conversation['id']}", use_container_width=True):
+                            outcome = unarchive_conversation(user, conversation["id"])
+                            if outcome.get("ok"):
+                                st.rerun()
+                            st.error(outcome.get("error", "Impossible de désarchiver la conversation."))
+                        if archived_trash_col.button("Supprimer", key=f"trash_archived_conversation_{conversation['id']}", use_container_width=True):
+                            outcome = trash_conversation(user, conversation["id"])
+                            if outcome.get("ok"):
+                                leave_conversation_if_active(conversation["id"])
+                                st.rerun()
+                            st.error(outcome.get("error", "Impossible de déplacer la conversation dans la corbeille."))
 
-        pending_delete = st.session_state.get("conversation_pending_delete")
-        if pending_delete:
-            st.warning("Confirmez-vous la suppression définitive de la corbeille ?" if pending_delete.get("kind") == "all" else "Confirmez-vous la suppression définitive de cette conversation ?")
-            confirm_col, cancel_col = st.columns(2)
-            if confirm_col.button("Confirmer la suppression", key="confirm_conversation_delete", use_container_width=True):
-                outcome = empty_trash(user) if pending_delete.get("kind") == "all" else delete_conversation_permanently(user, pending_delete["id"])
-                if outcome.get("ok"):
-                    if pending_delete.get("kind") == "one":
-                        leave_conversation_if_active(pending_delete["id"])
+            with st.expander("Corbeille"):
+                trashed = list_conversations(user, section="trash", query=search_text)
+                if not trashed.get("ok"):
+                    st.error(trashed.get("error", "Impossible de charger la corbeille."))
+                elif not trashed.get("items"):
+                    st.caption("La corbeille est vide.")
+                else:
+                    for conversation in trashed["items"]:
+                        st.caption(conversation["title"])
+                        restore_col, delete_col = st.columns(2)
+                        if restore_col.button("Restaurer", key=f"restore_conversation_{conversation['id']}", use_container_width=True):
+                            outcome = restore_conversation(user, conversation["id"])
+                            if outcome.get("ok"):
+                                unarchive_conversation(user, conversation["id"])
+                                activate_conversation(user, conversation["id"])
+                                st.rerun()
+                            st.error(outcome.get("error", "Impossible de restaurer la conversation."))
+                        if delete_col.button("Supprimer définitivement", key=f"request_delete_conversation_{conversation['id']}", use_container_width=True):
+                            st.session_state.conversation_pending_delete = {"kind": "one", "id": conversation["id"]}
+                            st.rerun()
+                if st.button("Vider la corbeille", key="request_empty_trash", use_container_width=True):
+                    st.session_state.conversation_pending_delete = {"kind": "all"}
+                    st.rerun()
+
+            pending_delete = st.session_state.get("conversation_pending_delete")
+            if pending_delete:
+                st.warning("Confirmez-vous la suppression définitive de la corbeille ?" if pending_delete.get("kind") == "all" else "Confirmez-vous la suppression définitive de cette conversation ?")
+                confirm_col, cancel_col = st.columns(2)
+                if confirm_col.button("Confirmer la suppression", key="confirm_conversation_delete", use_container_width=True):
+                    outcome = empty_trash(user) if pending_delete.get("kind") == "all" else delete_conversation_permanently(user, pending_delete["id"])
+                    if outcome.get("ok"):
+                        if pending_delete.get("kind") == "one":
+                            leave_conversation_if_active(pending_delete["id"])
+                        st.session_state.conversation_pending_delete = None
+                        st.rerun()
+                    st.error(outcome.get("error", "Impossible de supprimer les conversations."))
+                if cancel_col.button("Annuler", key="cancel_conversation_delete", use_container_width=True):
                     st.session_state.conversation_pending_delete = None
                     st.rerun()
-                st.error(outcome.get("error", "Impossible de supprimer les conversations."))
-            if cancel_col.button("Annuler", key="cancel_conversation_delete", use_container_width=True):
-                st.session_state.conversation_pending_delete = None
+            rename_key = f"rename_title_{st.session_state.current_conversation_id}"
+            with st.form(f"rename_conversation_{st.session_state.current_conversation_id}", clear_on_submit=True):
+                st.text_input("Renommer la conversation", key=rename_key,
+                              placeholder=st.session_state.get("conversation_title", ""), max_chars=120)
+                st.form_submit_button("Renommer", on_click=rename_active_conversation,
+                                      args=(user, rename_key), use_container_width=True)
+            rename_feedback = st.session_state.pop("conversation_rename_feedback", None)
+            if rename_feedback:
+                st.success(rename_feedback) if rename_feedback == "Titre mis à jour." else st.error(rename_feedback)
+            st.divider()
+            if st.button("Se déconnecter", use_container_width=True):
+                revoke_session(st.query_params.get("session", ""))
+                st.query_params.clear()
+                st.session_state.clear()
                 st.rerun()
-        rename_key = f"rename_title_{st.session_state.current_conversation_id}"
-        with st.form(f"rename_conversation_{st.session_state.current_conversation_id}", clear_on_submit=True):
-            st.text_input("Renommer la conversation", key=rename_key,
-                          placeholder=st.session_state.get("conversation_title", ""), max_chars=120)
-            st.form_submit_button("Renommer", on_click=rename_active_conversation,
-                                  args=(user, rename_key), use_container_width=True)
-        rename_feedback = st.session_state.pop("conversation_rename_feedback", None)
-        if rename_feedback:
-            st.success(rename_feedback) if rename_feedback == "Titre mis à jour." else st.error(rename_feedback)
-        st.divider()
-        if st.button("Se déconnecter", use_container_width=True):
-            revoke_session(st.query_params.get("session", ""))
-            st.query_params.clear()
-            st.session_state.clear()
+    if user["role"] == "secretaire" and is_secretary_workspace:
+        st.subheader("Espace secrétaire")
+        st.caption("Gérez le planning, les patients et les rappels depuis cet espace.")
+        if st.button("Assistant", key="enter_secretary_assistant", type="primary", icon="💬"):
+            st.session_state.secretary_page = "assistant"
             st.rerun()
-    secretary_assistant_tab = None
-    if user["role"] == "secretaire":
-        dashboard_tab, planning_tab, patients_tab, reminders_tab, secretary_assistant_tab = st.tabs(
-            ["Tableau de bord", "Planning", "Patients", "Rappels", "Assistant"]
+        dashboard_tab, planning_tab, patients_tab, reminders_tab = st.tabs(
+            ["Tableau de bord", "Planning", "Patients", "Rappels"]
         )
         with dashboard_tab:
             from src.tools.secretary import get_secretary_dashboard
@@ -636,9 +677,14 @@ else:
                             )
                             st.code(message, language=None)
         report_col = None
-        chat_col = secretary_assistant_tab
+        chat_col = st.container()
     elif user["role"] == "medecin":
-        report_col, chat_col = st.columns([1, 1], gap="large")
+        st.markdown(
+            '<div class="doctor-heading"><h2>Espace médecin</h2>'
+            '<p>Assistant clinique, agenda et compte rendu dicté</p></div>',
+            unsafe_allow_html=True,
+        )
+        chat_col, report_col = st.columns([1.18, 1], gap="large")
     elif user["role"] == "patient":
         from src.ui.patient import render_patient
         report_col = None
@@ -676,50 +722,88 @@ else:
                         saved_answer = append_message(
                             user, st.session_state.current_conversation_id, "assistant", answer
                         )
-                        if saved_answer.get("ok"):
-                            st.session_state.messages.append({"role":"assistant","content":answer})
-                        else:
-                            st.error(saved_answer.get("error", "Impossible d’enregistrer la réponse."))
-                        save_active_context(user)
-                        if result.get("pending"):
-                            st.session_state.pending_action = result["pending"]
-        if st.session_state.get("pending_action"):
-            pending = st.session_state.pending_action
-            action_labels = {
-                "book": "Confirmez-vous cette réservation ?",
-                "cancel": "Confirmez-vous cette annulation ?",
-                "reschedule": "Confirmez-vous ce déplacement ?",
-                "save_report": "Confirmez-vous l'enregistrement de ce compte rendu ?",
-            }
-            st.warning(
-                f"{action_labels.get(pending.get('action'), 'Confirmez-vous cette action ?')}\n\n"
-                f"{pending.get('summary', 'Vérifiez les détails avant de confirmer.')}"
-            )
-            col1, col2 = st.columns(2)
-            if col1.button("Confirmer l’action", key="confirm_change"):
-                outcome = execute_change(user, pending)
-                update_after_confirmation(st.session_state.dialogue_context, pending, outcome)
-                message = outcome.get("message", outcome.get("error", "Action terminée"))
+                st.divider()
+            if "messages" not in st.session_state: st.session_state.messages = []
+            if not st.session_state.messages and "quick" not in st.session_state:
+                st.write("Bonjour 👋 Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
+            for item in st.session_state.messages:
+                with st.chat_message(item["role"]):
+                    content = item["content"]
+                    if item["role"] == "assistant" and re.search(r"\[[^\[\]\n]+,\s*[^\[\]\n]+\]", content):
+                        content = format_document_answer(content)
+                    st.markdown(content)
+            typed = st.chat_input("Posez une question ou demandez un rendez-vous")
+            prompt = st.session_state.pop("quick", None) or typed
+            if prompt:
                 from src.tools.conversations import append_message
-                appended = append_message(user, st.session_state.current_conversation_id, "assistant", message)
-                if appended.get("ok"):
-                    st.session_state.messages.append({"role": "assistant", "content": message})
-                save_active_context(user)
-                del st.session_state.pending_action
-                st.rerun()
-            if col2.button("Ne pas confirmer", key="decline_change"):
-                st.session_state.dialogue_context["pending_detail"] = None
-                save_active_context(user)
-                del st.session_state.pending_action
-                st.info("Action abandonnée.")
+                stored = append_message(user, st.session_state.current_conversation_id, "user", prompt)
+                if not stored.get("ok"):
+                    st.error(stored.get("error", "Impossible d’enregistrer le message."))
+                else:
+                    st.session_state.conversation_title = stored["title"]
+                    previous_messages = list(st.session_state.messages)
+                    st.session_state.messages.append({"role":"user","content":prompt})
+                    with st.chat_message("user"): st.markdown(prompt)
+                    with st.chat_message("assistant"):
+                        with skeleton():
+                            result = run_agent(
+                                user, prompt, stream_final=False, history=previous_messages,
+                                context=st.session_state.dialogue_context,
+                            )
+                            answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
+                            if result.get("sources"):
+                                answer = format_document_answer(answer, result["sources"])
+                            st.markdown(answer)
+                            saved_answer = append_message(
+                                user, st.session_state.current_conversation_id, "assistant", answer
+                            )
+                            if saved_answer.get("ok"):
+                                st.session_state.messages.append({"role":"assistant","content":answer})
+                            else:
+                                st.error(saved_answer.get("error", "Impossible d’enregistrer la réponse."))
+                            save_active_context(user)
+                            if result.get("pending"):
+                                st.session_state.pending_action = result["pending"]
+            if st.session_state.get("pending_action"):
+                pending = st.session_state.pending_action
+                action_labels = {
+                    "book": "Confirmez-vous cette réservation ?",
+                    "cancel": "Confirmez-vous cette annulation ?",
+                    "reschedule": "Confirmez-vous ce déplacement ?",
+                    "save_report": "Confirmez-vous l'enregistrement de ce compte rendu ?",
+                }
+                st.warning(
+                    f"{action_labels.get(pending.get('action'), 'Confirmez-vous cette action ?')}\n\n"
+                    f"{pending.get('summary', 'Vérifiez les détails avant de confirmer.')}"
+                )
+                col1, col2 = st.columns(2)
+                if col1.button("Confirmer l’action", key="confirm_change"):
+                    outcome = execute_change(user, pending)
+                    update_after_confirmation(st.session_state.dialogue_context, pending, outcome)
+                    message = outcome.get("message", outcome.get("error", "Action terminée"))
+                    from src.tools.conversations import append_message
+                    appended = append_message(user, st.session_state.current_conversation_id, "assistant", message)
+                    if appended.get("ok"):
+                        st.session_state.messages.append({"role": "assistant", "content": message})
+                    save_active_context(user)
+                    del st.session_state.pending_action
+                    st.rerun()
+                if col2.button("Ne pas confirmer", key="decline_change"):
+                    st.session_state.dialogue_context["pending_detail"] = None
+                    save_active_context(user)
+                    del st.session_state.pending_action
+                    st.info("Action abandonnée.")
     if user["role"] == "medecin":
         with report_col:
-            st.divider()
-            st.subheader("Compte rendu dicté")
-            st.caption("Enregistrez ou importez un audio, corrigez le texte, puis relisez les champs avant l'enregistrement.")
-            audio = st.file_uploader("Importer un audio", type=["wav","mp3","m4a","webm"], key="report_audio_upload")
-            recorded_audio = st.audio_input("Enregistrer une dictée", key="report_audio_recording")
-            if st.button("Transcrire l'audio") and (audio or recorded_audio):
+            st.markdown('<div class="doctor-section-title">Compte rendu dicté</div>', unsafe_allow_html=True)
+            st.caption("Importez ou enregistrez une dictée, corrigez la transcription, puis validez les champs.")
+            st.markdown('<div class="doctor-step">01 · Ajouter une dictée</div>', unsafe_allow_html=True)
+            audio_col, recording_col = st.columns(2, gap="small")
+            with audio_col:
+                audio = st.file_uploader("Importer un fichier", type=["wav","mp3","m4a","webm"], key="report_audio_upload")
+            with recording_col:
+                recorded_audio = st.audio_input("Enregistrer", key="report_audio_recording")
+            if st.button("Transcrire l'audio", use_container_width=True) and (audio or recorded_audio):
                 from src.audio.transcribe import transcribe
                 try:
                     audio_source = recorded_audio or audio
@@ -728,8 +812,14 @@ else:
                     st.session_state.report_request_key = None
                 except ValueError as exc:
                     st.error(str(exc))
+            st.markdown('<div class="doctor-step">02 · Relire la transcription</div>', unsafe_allow_html=True)
             transcript = st.text_area("Transcription modifiable", value=st.session_state.get("transcript", ""), height=160)
-            if st.button("Structurer le compte rendu") and transcript.strip():
+            structure_col, manual_col = st.columns(2, gap="small")
+            with structure_col:
+                structure_clicked = st.button("Structurer le compte rendu", use_container_width=True)
+            with manual_col:
+                manual_clicked = st.button("Saisir les champs manuellement", use_container_width=True)
+            if structure_clicked and transcript.strip():
                 from src.audio.structure import structure_report
                 try:
                     with st.spinner("Vérification et structuration en cours…"):
@@ -741,12 +831,13 @@ else:
                 except Exception:
                     st.error("La structuration a échoué. Corrigez la transcription ou saisissez les champs manuellement.")
                     st.session_state.report_manual = True
-            if st.button("Saisir les champs manuellement"):
+            if manual_clicked:
                 st.session_state.report_json = {"motif": "", "examens": [], "suivi": None}
                 st.session_state.report_manual = True
                 st.session_state.report_request_key = None
             report = st.session_state.get("report_json")
             if report is not None:
+                st.markdown('<div class="doctor-step">03 · Vérifier et enregistrer</div>', unsafe_allow_html=True)
                 import json
                 from uuid import uuid4
                 from pydantic import ValidationError
