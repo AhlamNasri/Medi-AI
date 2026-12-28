@@ -153,7 +153,7 @@ else:
         )
     role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
     examples = {
-        "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?","Quels créneaux sont disponibles en médecine générale ?", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
+        "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?","Quels créneaux sont disponibles en médecine générale ?", "Montre mes rendez-vous", "Comment se préparer à un ECG ?", "Prendre rendez-vous", "Annuler un rendez-vous"],
         "secretaire": ["Montre les rendez-vous", "Quels créneaux sont disponibles ?", "Quels sont les horaires du samedi ?"],
         "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous", "Comment se préparer à un ECG ?"],
     }

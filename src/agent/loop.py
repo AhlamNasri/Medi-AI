@@ -702,6 +702,15 @@ def _run_agent(
                 return {"ok": False, "error": appts.get("error", "Impossible de charger les rendez-vous.")}
             items = appts.get("items", [])
             text_lower = text.lower()
+            # Aucun critère de description (date, heure, docteur, spécialité) : ce n'est pas une annulation par description
+            has_criteria = bool(
+                re.search(r"\b\d{1,2}\s+(?:décembre|janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)\b", text_lower)
+                or re.search(r"\b\d{1,2}h\b", text_lower)
+                or re.search(r"\b(?:leila|karim)\b", text_lower)
+                or re.search(r"\b(?:cardiologie|médecine generale|medecine generale)\b", text_lower)
+            )
+            if not has_criteria:
+                return {"ok": True, "answer": "Je n'ai pas identifié de numéro de rendez-vous explicite. Demandez la liste de vos rendez-vous et indiquez le numéro exact que vous souhaitez annuler."}
             matches = []
             for a in items:
                 if a.get("status") != "active":

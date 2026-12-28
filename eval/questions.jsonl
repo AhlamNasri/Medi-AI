@@ -29,3 +29,12 @@
 {"question": "Il me faut un cardiologue lundi.", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "list_availability", "tool_probe": true}
 {"question": "Réservez-moi le créneau numéro 12 pour un contrôle.", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "book_appointment", "tool_probe": true}
 {"question": "Peux-tu annuler mon rendez-vous demain ?", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "cancel_appointment", "tool_probe": true}
+{"question": "je veux reserver", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "book_appointment", "tool_probe": true}
+{"question": "cardiologue", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "book_appointment", "tool_probe": true}
+{"question": "médecine générale", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "book_appointment", "tool_probe": true}
+{"question": "mes rendez vous", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "list_appointments", "tool_probe": true}
+{"question": "mes reservation", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "list_appointments", "tool_probe": true}
+{"question": "annule le rendez vous n°12", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "cancel_appointment", "tool_probe": true}
+{"question": "annuler le rendez vous 3", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "cancel_appointment", "tool_probe": true}
+{"question": "annuler rendez vous Le 29 décembre 2026 à 9h avec le docteur Leila Démo en cardiologie", "documents_attendus": [], "mots_cles": [], "role": "patient", "outil_attendu": "cancel_appointment", "tool_probe": true}
+{"question": "je veux annuler un rendez vous", "documents_attendus": ["faq_rendez_vous.md"], "mots_cles": ["annuler", "rendez-vous", "numéro"], "role": "patient"}
