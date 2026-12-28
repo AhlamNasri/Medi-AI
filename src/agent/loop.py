@@ -242,11 +242,50 @@ def _format_doctor_patient_list(appointments: list[dict]) -> str:
     return "Patients ayant un rendez-vous actif dans votre agenda :\n" + "\n".join(lines)
 
 
+def _format_record_entry(item: dict) -> list[str]:
+    """Formate une note ou un compte rendu sans ajouter de faits cliniques."""
+    date_label = _format_date(item["date"])
+    content = str(item.get("content", ""))
+    report_prefix = "Compte rendu — Motif : "
+    exams_marker = "; Examens : "
+    if item.get("kind") != "compte_rendu" or not content.startswith(report_prefix):
+        return [f"- {date_label} : {content}"]
+
+    try:
+        motif, exam_payload = content[len(report_prefix):].split(exams_marker, 1)
+        exam_payload = exam_payload.lstrip()
+        exams, consumed = json.JSONDecoder().raw_decode(exam_payload)
+        suffix = exam_payload[consumed:]
+        follow_up_marker = "; Suivi : "
+        if not suffix.startswith(follow_up_marker):
+            return [f"- {date_label} : {content}"]
+        follow_up = suffix[len(follow_up_marker):].strip()
+        if not isinstance(exams, list):
+            return [f"- {date_label} : {content}"]
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return [f"- {date_label} : {content}"]
+
+    lines = [f"- {date_label} — Compte rendu", f"  - Motif : {motif.strip()}"]
+    if exams:
+        lines.append("  - Examens :")
+        for exam in exams:
+            if not isinstance(exam, dict):
+                continue
+            name = str(exam.get("nom") or "Examen")
+            result = exam.get("resultat")
+            detail = f" : {result}" if result else ""
+            lines.append(f"    - {name}{detail}")
+    else:
+        lines.append("  - Examens : aucun renseigné")
+    lines.append(f"  - Suivi : {follow_up or 'non renseigné'}")
+    return lines
+
+
 def _format_record_summary(patient_id: int, items: list[dict]) -> str:
-    """Présente les notes du dossier sans ajouter de faits cliniques."""
+    """Présente les notes et comptes rendus dans un format lisible."""
     if not items:
         return "Aucune note trouvée dans ce dossier."
-    entries = [f"- {_format_date(item['date'])} : {item['content']}" for item in items]
+    entries = [line for item in items for line in _format_record_entry(item)]
     note_count = sum(item.get("kind", "note") == "note" for item in items)
     report_count = len(items) - note_count
     counts = f"{note_count} note{'s' if note_count != 1 else ''}"

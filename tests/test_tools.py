@@ -9,7 +9,7 @@ from src.security.auth import authenticate
 from src.tools.appointments import book_appointment, request_change, execute_change, list_appointments, list_availability
 from src.tools.records import summarize_record
 from src.agent.registry import tools_for
-from src.agent.loop import run_agent
+from src.agent.loop import _format_record_summary, run_agent
 
 def setup_db(tmp_path: Path, monkeypatch):
     path = tmp_path / "tools.sqlite3"
@@ -333,6 +333,25 @@ def test_record_request_routes_directly_to_role_checked_tool(tmp_path, monkeypat
     assert "Sources :" not in allowed["answer"]
     assert denied["ok"] and "médecin" in denied["answer"]
     assert "Consultation de suivi enregistrée." not in denied["answer"]
+
+
+def test_record_summary_formats_report_json_as_readable_exam_bullets():
+    answer = _format_record_summary(1, [{
+        "date": "2026-12-27",
+        "kind": "compte_rendu",
+        "content": (
+            'Compte rendu — Motif : Douleur abdominale; Examens : '
+            '[{"nom":"Examen clinique","resultat":"Abdomen souple"},'
+            '{"nom":"Conclusion","resultat":"Aucun diagnostic posé"}]; '
+            'Suivi : non renseigné'
+        ),
+    }])
+
+    assert '{"nom":' not in answer
+    assert "- Motif : Douleur abdominale" in answer
+    assert "    - Examen clinique : Abdomen souple" in answer
+    assert "    - Conclusion : Aucun diagnostic posé" in answer
+    assert "- Suivi : non renseigné" in answer
 
 def test_agent_returns_the_checked_final_response_without_regenerating():
     class FakeLLM:

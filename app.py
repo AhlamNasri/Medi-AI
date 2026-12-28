@@ -79,6 +79,11 @@ def leave_conversation_if_active(conversation_id):
     st.session_state.secretary_pending_action = None
 
 
+def queue_quick_question(question):
+    """Place une question fréquente dans la conversation active."""
+    st.session_state.quick = question
+
+
 def french_date(value):
     """Formate une date ISO en français sans dépendre de la locale système."""
     from datetime import datetime
@@ -160,10 +165,11 @@ else:
     with st.sidebar:
         st.subheader(f"Espace {role_labels.get(user['role'], 'clinique')}")
         st.caption(f"Connecté en tant que {user['username']}")
-        st.write("Questions fréquentes")
-        for question in examples.get(user["role"], []):
-            st.button(question, key=f"q_{question}", use_container_width=True,
-                      on_click=st.session_state.__setitem__, args=("quick", question))
+        if user["role"] != "medecin":
+            st.write("Questions fréquentes")
+            for question in examples.get(user["role"], []):
+                st.button(question, key=f"q_{question}", use_container_width=True,
+                          on_click=st.session_state.__setitem__, args=("quick", question))
         st.divider()
         st.subheader("Conversations")
         if st.button("Nouvelle conversation", key="new_conversation", use_container_width=True):
@@ -638,7 +644,12 @@ else:
         report_col = None
         chat_col = secretary_assistant_tab
     elif user["role"] == "medecin":
-        report_col, chat_col = st.columns([1, 1], gap="large")
+        st.markdown(
+            '<div class="doctor-heading"><h2>Espace médecin</h2>'
+            '<p>Assistant clinique, agenda et compte rendu dicté</p></div>',
+            unsafe_allow_html=True,
+        )
+        chat_col, report_col = st.columns([1.18, 1], gap="large")
     elif user["role"] == "patient":
         from src.ui.patient import render_patient
         report_col = None
@@ -648,6 +659,21 @@ else:
         chat_col = st.container()
     
     with chat_col:
+        if user["role"] == "medecin":
+            st.markdown('<div class="doctor-section-title">Assistant clinique</div>', unsafe_allow_html=True)
+            st.caption("Posez une question sur votre agenda, un dossier patient ou les documents de la clinique.")
+            st.markdown('<div class="doctor-step">Questions fréquentes</div>', unsafe_allow_html=True)
+            quick_columns = st.columns(3, gap="small")
+            for column, question in zip(quick_columns, examples["medecin"]):
+                with column:
+                    st.button(
+                        question,
+                        key=f"doctor_quick_{question}",
+                        use_container_width=True,
+                        on_click=queue_quick_question,
+                        args=(question,),
+                    )
+            st.divider()
         if "messages" not in st.session_state: st.session_state.messages = []
         if not st.session_state.messages and "quick" not in st.session_state:
             st.write("Bonjour 👋 Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
@@ -714,12 +740,15 @@ else:
                 st.info("Action abandonnée.")
     if user["role"] == "medecin":
         with report_col:
-            st.divider()
-            st.subheader("Compte rendu dicté")
-            st.caption("Enregistrez ou importez un audio, corrigez le texte, puis relisez les champs avant l'enregistrement.")
-            audio = st.file_uploader("Importer un audio", type=["wav","mp3","m4a","webm"], key="report_audio_upload")
-            recorded_audio = st.audio_input("Enregistrer une dictée", key="report_audio_recording")
-            if st.button("Transcrire l'audio") and (audio or recorded_audio):
+            st.markdown('<div class="doctor-section-title">Compte rendu dicté</div>', unsafe_allow_html=True)
+            st.caption("Importez ou enregistrez une dictée, corrigez la transcription, puis validez les champs.")
+            st.markdown('<div class="doctor-step">01 · Ajouter une dictée</div>', unsafe_allow_html=True)
+            audio_col, recording_col = st.columns(2, gap="small")
+            with audio_col:
+                audio = st.file_uploader("Importer un fichier", type=["wav","mp3","m4a","webm"], key="report_audio_upload")
+            with recording_col:
+                recorded_audio = st.audio_input("Enregistrer", key="report_audio_recording")
+            if st.button("Transcrire l'audio", use_container_width=True) and (audio or recorded_audio):
                 from src.audio.transcribe import transcribe
                 try:
                     audio_source = recorded_audio or audio
@@ -728,8 +757,14 @@ else:
                     st.session_state.report_request_key = None
                 except ValueError as exc:
                     st.error(str(exc))
+            st.markdown('<div class="doctor-step">02 · Relire la transcription</div>', unsafe_allow_html=True)
             transcript = st.text_area("Transcription modifiable", value=st.session_state.get("transcript", ""), height=160)
-            if st.button("Structurer le compte rendu") and transcript.strip():
+            structure_col, manual_col = st.columns(2, gap="small")
+            with structure_col:
+                structure_clicked = st.button("Structurer le compte rendu", use_container_width=True)
+            with manual_col:
+                manual_clicked = st.button("Saisir les champs manuellement", use_container_width=True)
+            if structure_clicked and transcript.strip():
                 from src.audio.structure import structure_report
                 try:
                     with st.spinner("Vérification et structuration en cours…"):
@@ -741,12 +776,13 @@ else:
                 except Exception:
                     st.error("La structuration a échoué. Corrigez la transcription ou saisissez les champs manuellement.")
                     st.session_state.report_manual = True
-            if st.button("Saisir les champs manuellement"):
+            if manual_clicked:
                 st.session_state.report_json = {"motif": "", "examens": [], "suivi": None}
                 st.session_state.report_manual = True
                 st.session_state.report_request_key = None
             report = st.session_state.get("report_json")
             if report is not None:
+                st.markdown('<div class="doctor-step">03 · Vérifier et enregistrer</div>', unsafe_allow_html=True)
                 import json
                 from uuid import uuid4
                 from pydantic import ValidationError
