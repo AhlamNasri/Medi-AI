@@ -115,11 +115,25 @@ def _answer_covers_supported_query_terms(query: str, answer: str, passages: list
     return True
 
 
-def _answer_from_passages(passages: list[dict]) -> str:
-    """Retourne les extraits cités si la réponse générée n'est pas étayée."""
-    return "\n\n".join(
-        f"[{item['file']}, {item['section']}] {item['text'].strip()}" for item in passages
-    )
+def _answer_from_passages(passages: list[dict], query: str) -> str:
+    """Construit une réponse courte depuis les phrases utiles des passages."""
+    ranked: list[tuple[int, int, str]] = []
+    for passage_index, item in enumerate(passages):
+        sentences = re.split(r"(?<=[.!?])\s+|\n+", item["text"].strip())
+        for sentence in sentences:
+            cleaned = re.sub(r"^[-•*]\s*", "", sentence).strip()
+            score = _overlap(query, cleaned)
+            if cleaned and score:
+                ranked.append((score, passage_index, cleaned))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    answer_parts: list[str] = []
+    seen: set[str] = set()
+    for _, _, sentence in ranked:
+        key = re.sub(r"\W+", " ", sentence.casefold()).strip()
+        if key not in seen:
+            seen.add(key)
+            answer_parts.append(sentence)
+    return " ".join(answer_parts[:6])
 
 def search_documents(user: dict, query: str, retriever: Retriever | None = None, llm: LLMClient | None = None) -> dict:
     """Répond avec les seuls passages accessibles et des citations vérifiées."""
@@ -193,7 +207,7 @@ def search_documents(user: dict, query: str, retriever: Retriever | None = None,
         not _answer_is_grounded(answer, passages)
         or not _answer_covers_supported_query_terms(original_query, answer, passages)
     ):
-        answer = _answer_from_passages(passages)
+        answer = _answer_from_passages(passages, search_query)
     sources = list(dict.fromkeys(f"[{p['file']}, {p['section']}]" for p in passages))
     refusal = re.match(
         r"^\s*Je ne sais pas d'après les documents de la clinique\.?\s*(?:Cependant,?\s*)?",

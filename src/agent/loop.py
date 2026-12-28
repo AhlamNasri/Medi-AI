@@ -155,6 +155,80 @@ def _format_datetime(value: str) -> str:
         return str(value)
     return f"{_format_date(parsed.date().isoformat())} à {parsed:%H h %M}"
 
+def _finish(answer: str, stream_final: bool) -> dict:
+    """Retourne une réponse prête pour l'affichage."""
+    return {"ok": True, "answer": answer}
+
+
+def _format_appointments(user: dict, items: list[dict]) -> str:
+    """Présente les rendez-vous selon le rôle connecté."""
+    if not items:
+        return "Aucun rendez-vous trouvé."
+    role = user.get("role")
+    heading = "Votre agenda :" if role == "medecin" else "Rendez-vous de la clinique :" if role == "secretaire" else "Vos rendez-vous :"
+    lines = []
+    for item in items:
+        status = "confirmé" if item["status"] == "active" else "annulé" if item["status"] == "cancelled" else item["status"]
+        details = []
+        if role in {"medecin", "secretaire"} and item.get("full_name"):
+            details.append(item["full_name"])
+        if role == "secretaire" and item.get("doctor_name"):
+            specialty = item.get("specialty")
+            details.append(item["doctor_name"] + (f" ({specialty})" if specialty else ""))
+        if role in {"medecin", "secretaire"} and item.get("reason"):
+            details.append(item["reason"])
+        details.append(status)
+        lines.append(f"- {_format_datetime(item['start_at'])} — {', '.join(details)} (RDV n° {item['id']})")
+    return heading + "\n" + "\n".join(lines)
+
+def _is_appointment_count_request(text: str) -> bool:
+    """Repère une demande de comptage des rendez-vous d'une spécialité."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    asks_count = re.search(r"\b(?:combien|nombre)\b", normalized)
+    mentions_appointments = re.search(r"\b(?:rendez\s+vous|rdv)\b", normalized)
+    mentions_specialty = re.search(
+        r"\b(?:cardiolog\w*|generalist\w*|medecine generale)\b", normalized
+    )
+    asks_price = re.search(r"\b(?:cout|prix|tarif|combien coute)\b", normalized)
+    return bool(asks_count and mentions_appointments and mentions_specialty and not asks_price)
+
+
+def _requested_appointment_specialty(text: str) -> tuple[str, str] | None:
+    """Retourne la spécialité explicitement demandée dans une question de RDV."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    if re.search(r"\bcardiolog\w*\b", normalized):
+        return "cardiologie", "cardiologie"
+    if re.search(r"\b(?:generalist\w*|medecine generale)\b", normalized):
+        return "medecine generale", "médecine générale"
+    return None
+
+
+def _is_patient_appointments_by_specialty_request(text: str) -> bool:
+    """Repère une question « qui sont les patients » liée à une spécialité."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    asks_who = re.search(r"\b(?:qui|quel|quels|quelle|quelles)\b", normalized)
+    mentions_patients = re.search(r"\bpatients?\b", normalized)
+    mentions_appointments = re.search(r"\b(?:rendez\s+vous|rdv)\b", normalized)
+    return bool(
+        asks_who
+        and mentions_patients
+        and mentions_appointments
+        and _requested_appointment_specialty(text)
+    )
+
+
+def _is_appointment_list_request(text: str) -> bool:
+    """Repère les demandes de liste sans confondre une question de procédure."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    if re.match(r"^(?:comment|pourquoi|que faire pour)\b", normalized):
+        return False
+    asks_to_list = re.search(
+        r"\b(?:donne|donner|liste|affiche|montre|voir|vois|consulte|consulter)\b",
+        normalized,
+    )
+    mentions_appointments = re.search(r"\b(?:rendez\s+vous|rdv)\b", normalized)
+    return bool(asks_to_list and mentions_appointments)
+
 
 def _format_patient_search(items: list[dict], role: str) -> str:
     """Présente les patients sans exposer les champs hors du rôle connecté."""
@@ -572,6 +646,73 @@ def _run_agent(
     if safety:
         return {"ok": True, "answer": safety}
 
+    if SOCIAL_ONLY.fullmatch(text) and _normalize_intent_text(text).strip(" !?.") in {"bonjour", "salut", "bonsoir"}:
+        return {"ok": True, "answer": "Bonjour ! Comment puis-je vous aider ?"}
+
+    if user.get("role") == "secretaire" and _is_patient_appointments_by_specialty_request(text):
+        payload = FUNCTIONS["list_appointments"](user)
+        update_from_tool(context, user, "list_appointments", {}, payload)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de lire les rendez-vous."), stream_final)
+        specialty = _requested_appointment_specialty(text)
+        assert specialty is not None
+        specialty_key, specialty_label = specialty
+        patients = []
+        seen_patient_ids = set()
+        for item in payload.get("items", []):
+            if (
+                item.get("status") != "active"
+                or _normalize_intent_text(item.get("specialty", "")) != specialty_key
+                or item.get("patient_id") in seen_patient_ids
+            ):
+                continue
+            seen_patient_ids.add(item.get("patient_id"))
+            details = item.get("full_name", "Patient")
+            if item.get("start_at"):
+                details += f" — {_format_datetime(item['start_at'])}"
+            if item.get("doctor_name"):
+                details += f" — {item['doctor_name']}"
+            patients.append(details)
+        if not patients:
+            answer = f"Aucun patient n’a de rendez-vous actif en {specialty_label}."
+        else:
+            answer = f"Patients ayant un rendez-vous actif en {specialty_label} :\n" + "\n".join(
+                f"- {patient}" for patient in patients
+            )
+        return _finish(answer, stream_final)
+
+    if user.get("role") == "secretaire" and _is_appointment_count_request(text):
+        payload = FUNCTIONS["list_appointments"](user)
+        update_from_tool(context, user, "list_appointments", {}, payload)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de lire les rendez-vous."), stream_final)
+        normalized = _normalize_intent_text(text)
+        if "cardiolog" in normalized:
+            specialty = "cardiologie"
+            subject = "Le cardiologue"
+        else:
+            specialty = "medecine generale"
+            subject = "Le médecin généraliste"
+        items = [
+            item for item in payload.get("items", [])
+            if item.get("status") == "active"
+            and _normalize_intent_text(item.get("specialty", "")) == specialty
+        ]
+        if not items:
+            answer = f"{subject} n’a aucun rendez-vous actif."
+        else:
+            answer = f"{subject} a {len(items)} rendez-vous actifs."
+        return _finish(answer, stream_final)
+
+    if user.get("role") == "secretaire" and _is_appointment_list_request(text):
+        payload = FUNCTIONS["list_appointments"](user)
+        update_from_tool(context, user, "list_appointments", {}, payload)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de lire les rendez-vous."), stream_final)
+        items=payload.get("items", [])
+        answer = _format_appointments(user, items)
+        return _finish(answer, stream_final)
+
     if user.get("role") == "medecin" and _is_doctor_agenda_request(text):
         payload = FUNCTIONS["list_appointments"](user)
         update_from_tool(context, user, "list_appointments", {}, payload)
@@ -675,7 +816,9 @@ def _run_agent(
                     return {"ok": True, "answer": f"Le créneau désigné est le créneau n° {slot_id} du {item.get('start_at', '')[0:10]} à {item.get('start_at', '')[11:16]}. Quel est le motif du rendez-vous ?"}
                 payload = FUNCTIONS["book_appointment"](user, slot_id=slot_id, reason=reason)
                 update_from_tool(context, user, "book_appointment", {"slot_id": slot_id, "reason": reason}, payload)
-                return {"ok": True, "answer": f"Rendez-vous réservé (ID {payload['appointment_id']})."} if payload.get("ok") else {"ok": False, "error": payload.get("error", "La réservation a échoué.")}
+                if payload.get("pending"):
+                    return {"ok": True, "pending": payload["pending"]}
+                return {"ok": False, "error": payload.get("error", "La réservation a échoué.")}
 
         if context.get("last_list", {}).get("kind") == "availability" and _is_daypart_followup(text):
             filters = {
@@ -731,9 +874,9 @@ def _run_agent(
         if "book_appointment" not in allowed_tools(user.get("role", "")):
             return {"ok": True, "answer": "La réservation n'est pas autorisée pour votre rôle."}
         payload = _call_tool(user, "book_appointment", {"slot_id": selected["slot_id"], "reason": reason}, text)
-        if payload.get("ok"):
-            return {"ok": True, "answer": f"Rendez-vous réservé (ID {payload['appointment_id']})."}
-        return {"ok": True, "answer": payload.get("error", "La réservation a échoué.")}
+        if payload.get("pending"):
+            return {"ok": True, "pending": payload["pending"]}
+        return {"ok": False, "error": payload.get("error", "La réservation a échoué.")}
 
     if _is_daypart_followup(text) and availability_context:
         query = availability_context[0]
