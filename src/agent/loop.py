@@ -165,7 +165,40 @@ def _format_appointments(user: dict, items: list[dict]) -> str:
     if not items:
         return "Aucun rendez-vous trouvé."
     role = user.get("role")
-    heading = "Votre agenda :" if role == "medecin" else "Rendez-vous de la clinique :" if role == "secretaire" else "Vos rendez-vous :"
+
+    _MOIS = {
+        1: "janvier", 2: "février", 3: "mars", 4: "avril", 5: "mai", 6: "juin",
+        7: "juillet", 8: "août", 9: "septembre", 10: "octobre", 11: "novembre", 12: "décembre",
+    }
+
+    def _fmt_patient(item: dict) -> str:
+        try:
+            parsed = datetime.fromisoformat(item["start_at"].replace("Z", "+00:00"))
+            jour = parsed.day
+            mois = _MOIS[parsed.month]
+            heure = f"{parsed.hour:02d}:{parsed.minute:02d}"
+        except (TypeError, ValueError, KeyError):
+            jour, mois, heure = "", "", ""
+        status = item.get("status", "active")
+        status_mot = "confirmé" if status == "active" else "annulé" if status == "cancelled" else status
+        annule_phrase = " Ce rendez-vous a été annulé." if status == "cancelled" else ""
+        doctor = item.get("doctor_name", "inconnu")
+        # Évite le doublon "docteur Dr X" quand le nom contient déjà "Dr "
+        if doctor.startswith("Dr "):
+            doctor_label = doctor
+        else:
+            doctor_label = f"docteur {doctor}"
+        return (
+            f"Rendez-vous numéro {item['id']}, le {jour} {mois} à {heure}, "
+            f"avec le {doctor_label} en {item.get('specialty', '—')}. "
+            f"Le motif est {item.get('reason', 'non précisé')}.{annule_phrase}"
+        )
+
+    if role == "patient":
+        lines = [_fmt_patient(item) for item in items]
+        return "Voici vos rendez-vous :\n\n" + "\n".join(lines)
+
+    heading = "Votre agenda :" if role == "medecin" else "Rendez-vous de la clinique :"
     lines = []
     for item in items:
         status = "confirmé" if item["status"] == "active" else "annulé" if item["status"] == "cancelled" else item["status"]
@@ -214,6 +247,15 @@ def _is_patient_appointments_by_specialty_request(text: str) -> bool:
         and mentions_patients
         and mentions_appointments
         and _requested_appointment_specialty(text)
+    )
+
+
+def _is_booking_start(text: str) -> bool:
+    """Repère une demande de démarrage de réservation (ex: \"Prendre rendez-vous\")."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    return bool(
+        re.search(r"\b(?:prendre|reserv|book)\b", normalized)
+        and re.search(r"\b(?:rendez[- ]vous|rdv)\b", normalized)
     )
 
 
@@ -646,6 +688,44 @@ def _run_agent(
     if safety:
         return {"ok": True, "answer": safety}
 
+    # Détection directe d'annulation par numéro explicite (ex: "annule le rdv n°12" ou "annuler le rendez vous 3")
+    # Placée avant resolve_simple_reference pour éviter l'interception "Plusieurs rendez-vous correspondent"
+    _cancel_match = re.search(
+        r"\b(?:annul\w*|annuler|supprimer|retirer)\b.*\bn[°o]\s*:?\s*(\d+)\b",
+        _normalize_intent_text(text),
+    )
+    if not _cancel_match:
+        _cancel_match = re.search(
+            r"\b(?:annul\w*|annuler|supprimer|retirer)\b.*\b(\d{1,4})\b",
+            _normalize_intent_text(text),
+        )
+    if _cancel_match:
+        _appointment_id = int(_cancel_match.group(1))
+        if "cancel_appointment" not in allowed_tools(user.get("role", "")):
+            return {"ok": True, "answer": "L'annulation de rendez-vous n'est pas autorisée pour votre rôle."}
+        if user.get("role") == "patient":
+            from src.tools.appointments import list_appointments
+            _appts = list_appointments(user)
+            if _appts.get("ok"):
+                _my_ids = [int(a["id"]) for a in _appts.get("items", [])]
+                if _appointment_id not in _my_ids:
+                    return {"ok": True, "answer": "Ce rendez-vous n'existe pas ou ne vous appartient pas."}
+        try:
+            from src.tools.appointments import request_change
+            _payload = request_change(user, "cancel", _appointment_id)
+        except Exception as _exc:
+            return {"ok": False, "error": f"Erreur lors de l'annulation : {_exc}"}
+        if _payload.get("ok") and _payload.get("pending"):
+            return {"ok": True, "pending": _payload["pending"]}
+        return {"ok": True, "answer": _payload.get("error", "L'annulation a échoué.")}
+
+    # Annulation sans numéro explicite (ex: "Annuler un rendez-vous" seul) :
+    # ne pas laisser resolve_simple_reference matcher tous les rendez-vous.
+    if re.search(r"\b(?:annul\w*|annuler|supprimer|retirer)\b", _normalize_intent_text(text)):
+        if "cancel_appointment" not in allowed_tools(user.get("role", "")):
+            return {"ok": True, "answer": "L'annulation de rendez-vous n'est pas autorisée pour votre rôle."}
+        return {"ok": True, "answer": "Je n'ai pas identifié de numéro de rendez-vous explicite. Demandez la liste de vos rendez-vous et indiquez le numéro exact que vous souhaitez annuler."}
+
     if SOCIAL_ONLY.fullmatch(text) and _normalize_intent_text(text).strip(" !?.") in {"bonjour", "salut", "bonsoir"}:
         return {"ok": True, "answer": "Bonjour ! Comment puis-je vous aider ?"}
 
@@ -712,6 +792,87 @@ def _run_agent(
         items=payload.get("items", [])
         answer = _format_appointments(user, items)
         return _finish(answer, stream_final)
+
+    if user.get("role") == "patient" and _is_appointment_list_request(text):
+        payload = FUNCTIONS["list_appointments"](user)
+        update_from_tool(context, user, "list_appointments", {}, payload)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de lire vos rendez-vous."), stream_final)
+        items = payload.get("items", [])
+        # Si l'utilisateur donne aussi un numéro de rendez-vous, proposer l'annulation
+        numero_match = re.search(r"\b(\d{1,4})\b", _normalize_intent_text(text))
+        if numero_match:
+            appointment_id = int(numero_match.group(1))
+            active_items = [a for a in items if a.get("status") == "active"]
+            if any(int(a["id"]) == appointment_id for a in active_items):
+                from src.tools.appointments import request_change
+                context["last_list"] = None
+                payload_cancel = request_change(user, "cancel", appointment_id)
+                if payload_cancel.get("ok") and payload_cancel.get("pending"):
+                    return {"ok": True, "pending": payload_cancel["pending"]}
+                return _finish(payload_cancel.get("error", "L'annulation a échoué."), stream_final)
+            elif any(int(a["id"]) == appointment_id for a in items):
+                return _finish("Ce rendez-vous est déjà annulé ou terminé.", stream_final)
+        answer = _format_appointments(user, items)
+        return _finish(answer, stream_final)
+
+    if user.get("role") == "patient" and _is_booking_start(text):
+        payload = FUNCTIONS["list_availability"](user)
+        update_from_tool(context, user, "list_availability", {}, payload)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de lire les disponibilités."), stream_final)
+        items = payload.get("items", [])
+        if not items:
+            return _finish("Aucun créneau disponible pour le moment.", stream_final)
+        context["last_list"] = {"kind": "availability", "items": items}
+        lines = ["Voici les créneaux disponibles :\n"]
+        for i, slot in enumerate(items[:10], 1):
+            doctor = slot.get("full_name", slot.get("doctor_name", "inconnu"))
+            if doctor.startswith("Dr "):
+                doctor_label = doctor
+            else:
+                doctor_label = f"Dr {doctor}"
+            lines.append(f"{i}. {_format_datetime(slot['start_at'])} — {doctor_label} ({slot.get('specialty', '—')})")
+        lines.append("\nQuel numéro choisissez-vous ? Précisez aussi le motif du rendez-vous.")
+        return _finish("\n".join(lines), stream_final)
+
+    if user.get("role") == "patient" and context.get("last_list", {}).get("kind") == "availability":
+        m = re.fullmatch(r"\s*(\d{1,2})\s*", text)
+        if m:
+            idx = int(m.group(1)) - 1
+            items = context["last_list"]["items"]
+            if idx < 0 or idx >= len(items):
+                return _finish("Ce numéro n'existe pas dans la liste proposée. Choisissez un numéro entre 1 et 10.", stream_final)
+            selected = items[idx]
+            try:
+                payload = FUNCTIONS["book_appointment"](user, slot_id=int(selected["id"]), reason="motif à préciser")
+            except Exception as exc:
+                return _finish(f"Erreur lors de la réservation : {exc}", stream_final)
+            context["last_list"] = None
+            if payload.get("ok") and payload.get("pending"):
+                return {"ok": True, "pending": payload["pending"]}
+            return _finish(payload.get("error", "La réservation a échoué."), stream_final)
+
+    if user.get("role") == "patient" and context.get("last_list", {}).get("kind") != "availability":
+        # Numéro pur (ex: "15") : tentative d'annulation directe d'un rendez-vous actif
+        m = re.fullmatch(r"\s*(\d{1,4})\s*", text)
+        if m:
+            appointment_id = int(m.group(1))
+            from src.tools.appointments import list_appointments, request_change
+            appts = list_appointments(user)
+            if appts.get("ok"):
+                all_items = appts.get("items", [])
+                active_items = [a for a in all_items if a.get("status") == "active"]
+                if any(int(a["id"]) == appointment_id for a in active_items):
+                    context["last_list"] = None
+                    payload_cancel = request_change(user, "cancel", appointment_id)
+                    if payload_cancel.get("ok") and payload_cancel.get("pending"):
+                        return {"ok": True, "pending": payload_cancel["pending"]}
+                    return _finish(payload_cancel.get("error", "L'annulation a échoué."), stream_final)
+                elif any(int(a["id"]) == appointment_id for a in all_items):
+                    return _finish("Ce rendez-vous est déjà annulé ou terminé.", stream_final)
+                else:
+                    return _finish("Ce rendez-vous n'existe pas ou ne vous appartient pas.", stream_final)
 
     if user.get("role") == "medecin" and _is_doctor_agenda_request(text):
         payload = FUNCTIONS["list_appointments"](user)
