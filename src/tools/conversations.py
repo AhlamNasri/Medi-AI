@@ -106,7 +106,8 @@ def list_conversations(user: dict, section: str = "active", query: str = "") -> 
         "trash": "deleted_at IS NOT NULL",
     }
     sql = (
-        "SELECT id,title,created_at,updated_at,archived_at,deleted_at "
+        "SELECT id,title,created_at,updated_at,archived_at,deleted_at,"
+        "(SELECT COUNT(*) FROM conversation_messages m WHERE m.conversation_id=conversations.id) AS message_count "
         "FROM conversations WHERE user_id=? AND " + conditions[args.section]
     )
     params: list = [user_id]

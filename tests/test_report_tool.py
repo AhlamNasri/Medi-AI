@@ -117,10 +117,15 @@ def test_whisper_model_is_loaded_once(monkeypatch):
         def __init__(self, *args, **kwargs):
             calls.append(True)
 
-        def transcribe(self, path, language):
+        def transcribe(self, path, **kwargs):
             return [Segment()], None
 
     monkeypatch.setattr(audio_transcription, "WhisperModel", FakeWhisper)
+    monkeypatch.setattr(
+        audio_transcription,
+        "decode_audio",
+        lambda *args, **kwargs: audio_transcription.np.ones(1600, dtype=audio_transcription.np.float32),
+    )
     audio_transcription._get_model.cache_clear()
     assert audio_transcription.transcribe(b"first", model_name="test-cache") == "transcription"
     assert audio_transcription.transcribe(b"second", model_name="test-cache") == "transcription"

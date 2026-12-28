@@ -39,6 +39,12 @@ button[data-baseweb="tab"][aria-selected="true"] p { color:#fff; }
 [data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div { border-radius:12px !important; }
 [data-testid="stDataFrame"], [data-testid="stFileUploaderDropzone"], [data-testid="stAlert"] > div { border-radius:14px; overflow:hidden; }
 [data-testid="stChatMessage"] { animation:rise .35s ease both; }
+.doctor-heading { padding:1.15rem 1.4rem; margin:0 0 1.1rem; border:1px solid rgba(18,137,123,.18);
+  border-left:5px solid #e0a526; border-radius:16px; background:linear-gradient(120deg,rgba(18,137,123,.09),rgba(255,255,255,.75)); }
+.doctor-heading h2 { margin:0; color:#0b4f4a; font-size:1.45rem; }
+.doctor-heading p { margin:.25rem 0 0; color:#536b68; }
+.doctor-section-title { color:#0b4f4a; font-size:1.15rem; font-weight:700; margin:.25rem 0 .15rem; }
+.doctor-step { color:#0b6b62; font-size:.78rem; font-weight:700; letter-spacing:.06em; text-transform:uppercase; }
 /* Squelette de chargement */
 @keyframes shimmer { from {background-position:200% 0} to {background-position:-200% 0} }
 .sk { height:14px; margin:12px 0; border-radius:8px; background:linear-gradient(90deg,rgba(18,137,123,.12) 25%,rgba(18,137,123,.32) 50%,rgba(18,137,123,.12) 75%);

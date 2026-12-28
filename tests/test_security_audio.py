@@ -58,17 +58,78 @@ def test_transcription_uses_french_and_removes_temporary_audio(monkeypatch):
         def __init__(self, model_name, device, compute_type):
             assert (model_name, device, compute_type) == ("tiny", "cpu", "int8")
 
-        def transcribe(self, path, language):
+        def transcribe(self, path, **options):
             paths.append(path)
             assert Path(path).read_bytes() == b"audio-test"
-            assert language == "fr"
+            assert options["language"] == "fr"
+            assert options["vad_filter"] is True
+            assert options["condition_on_previous_text"] is False
+            assert options["hallucination_silence_threshold"] == 1.5
             return [SimpleNamespace(text=" Bonjour "), SimpleNamespace(text=" ECG.")], None
 
     monkeypatch.setattr(transcribe_module, "WhisperModel", FakeWhisper)
+    monkeypatch.setattr(transcribe_module, "decode_audio", lambda *args, **kwargs: np.ones(1600, dtype=np.float32))
     monkeypatch.setattr(transcribe_module, "WHISPER_MODEL", "tiny")
+    transcribe_module._get_model.cache_clear()
     result = transcribe_module.transcribe(b"audio-test")
     assert result == "Bonjour ECG."
     assert len(paths) == 1 and not Path(paths[0]).exists()
+    transcribe_module._get_model.cache_clear()
+
+
+def test_silent_audio_is_rejected_before_whisper(monkeypatch):
+    import src.audio.transcribe as transcribe_module
+
+    class WhisperMustNotRun:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("Whisper must not load for digital silence")
+
+    monkeypatch.setattr(transcribe_module, "decode_audio", lambda *args, **kwargs: np.zeros(16000, dtype=np.float32))
+    monkeypatch.setattr(transcribe_module, "WhisperModel", WhisperMustNotRun)
+    transcribe_module._get_model.cache_clear()
+    with pytest.raises(ValueError, match="Aucune parole exploitable"):
+        transcribe_module.transcribe(b"silent-audio")
+    transcribe_module._get_model.cache_clear()
+
+
+def test_segments_with_multiple_hallucination_signals_are_discarded(monkeypatch):
+    import src.audio.transcribe as transcribe_module
+
+    class FakeWhisper:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, *args, **kwargs):
+            return [
+                SimpleNamespace(text="Phrase parlée.", no_speech_prob=0.1, avg_logprob=-0.2, compression_ratio=1.1),
+                SimpleNamespace(text="Merci d'avoir regardé la vidéo.", no_speech_prob=0.95, avg_logprob=-1.5, compression_ratio=1.2),
+            ], None
+
+    monkeypatch.setattr(transcribe_module, "decode_audio", lambda *args, **kwargs: np.ones(1600, dtype=np.float32))
+    monkeypatch.setattr(transcribe_module, "WhisperModel", FakeWhisper)
+    transcribe_module._get_model.cache_clear()
+    with pytest.raises(ValueError, match="passages de l'audio sont incertains"):
+        transcribe_module.transcribe(b"speech-audio", model_name="segment-filter")
+    transcribe_module._get_model.cache_clear()
+
+
+def test_known_subtitle_boilerplate_is_flagged(monkeypatch):
+    import src.audio.transcribe as transcribe_module
+
+    class FakeWhisper:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, *args, **kwargs):
+            return [SimpleNamespace(text="Sous-titres réalisés par la communauté d'Amara.org")], None
+
+    monkeypatch.setattr(transcribe_module, "decode_audio", lambda *args, **kwargs: np.ones(1600, dtype=np.float32))
+    monkeypatch.setattr(transcribe_module, "WhisperModel", FakeWhisper)
+    transcribe_module._get_model.cache_clear()
+    with pytest.raises(ValueError, match="phrase de sous-titres souvent hallucinée"):
+        transcribe_module.transcribe(b"shouting-audio", model_name="boilerplate-filter")
+    transcribe_module._get_model.cache_clear()
+
 
 def test_structure_report_retries_with_actual_validation_error():
     class CorrectionLLM:
@@ -89,11 +150,12 @@ def test_transcription_decoder_errors_are_user_readable(monkeypatch):
     paths = []
     class BrokenWhisper:
         def __init__(self, model_name, device, compute_type): pass
-        def transcribe(self, path, language):
+        def transcribe(self, path, **kwargs):
             paths.append(path)
             raise RuntimeError("decoder failed")
     transcribe_module._get_model.cache_clear()
     monkeypatch.setattr(transcribe_module, "WhisperModel", BrokenWhisper)
+    monkeypatch.setattr(transcribe_module, "decode_audio", lambda *args, **kwargs: np.ones(1600, dtype=np.float32))
     with pytest.raises(ValueError, match="n'a pas pu être décodé"):
         transcribe_module.transcribe(b"bad-audio", model_name="decoder-error")
     assert paths and not Path(paths[0]).exists()

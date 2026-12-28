@@ -2,7 +2,7 @@
 ## Définition
 ECG signifie électrocardiogramme. Dans ce document, le terme désigne l'examen appelé électrocardiogramme.
 ## Le jour du rendez-vous
-Portez des vêtements faciles à retirer du haut du corps. Évitez d'appliquer une crème sur le torse juste avant l'examen. L'examen est indolore et dure quelques minutes.
+Pour l'ECG, portez des vêtements faciles à retirer du haut du corps. Évitez d'appliquer une crème sur le torse juste avant l'examen. L'examen est indolore et dure quelques minutes.
 ## Accueil
 Présentez votre ordonnance et arrivez dix minutes avant l'heure prévue.
 À l'accueil, confirmez votre identité et signalez si vous avez besoin d'aide pour vous installer. Si vous possédez un ancien compte rendu d'ECG ou une ordonnance liée à l'examen, apportez-les. L'équipe vous expliquera où déposer vos affaires et quand l'examen commencera.

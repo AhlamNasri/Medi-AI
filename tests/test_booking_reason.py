@@ -7,6 +7,7 @@ import src.agent.loop as agent_loop
 import src.db.database as database
 from src.db.seed import seed
 from src.security.auth import authenticate
+from src.tools.appointments import execute_change
 
 
 class BookingLLM:
@@ -96,6 +97,17 @@ def test_agent_uses_only_the_reason_supplied_by_the_user(tmp_path, monkeypatch) 
     assert model.called
     assert result["ok"]
     assert sent_arguments == [{"slot_id": slot_id, "reason": "consultation de suivi"}]
+    pending = result["pending"]
+    assert pending["action"] == "book"
+    assert pending["reason"] == "consultation de suivi"
+    with database.connect() as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM appointments WHERE slot_id=?", (slot_id,)
+        ).fetchone()[0]
+    assert count == 0
+
+    assert execute_change(user, pending)["ok"]
     with database.connect() as db:
         saved = db.execute("SELECT reason FROM appointments WHERE slot_id=?", (slot_id,)).fetchone()
+    assert saved is not None
     assert saved["reason"] == "consultation de suivi"
