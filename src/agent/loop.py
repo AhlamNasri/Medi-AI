@@ -439,6 +439,30 @@ def _is_appointment_count_request(text: str) -> bool:
     return bool(asks_count and mentions_appointments and mentions_specialty and not asks_price)
 
 
+def _requested_appointment_specialty(text: str) -> tuple[str, str] | None:
+    """Retourne la spécialité explicitement demandée dans une question de RDV."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    if re.search(r"\bcardiolog\w*\b", normalized):
+        return "cardiologie", "cardiologie"
+    if re.search(r"\b(?:generalist\w*|medecine generale)\b", normalized):
+        return "medecine generale", "médecine générale"
+    return None
+
+
+def _is_patient_appointments_by_specialty_request(text: str) -> bool:
+    """Repère une question « qui sont les patients » liée à une spécialité."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    asks_who = re.search(r"\b(?:qui|quel|quels|quelle|quelles)\b", normalized)
+    mentions_patients = re.search(r"\bpatients?\b", normalized)
+    mentions_appointments = re.search(r"\b(?:rendez\s+vous|rdv)\b", normalized)
+    return bool(
+        asks_who
+        and mentions_patients
+        and mentions_appointments
+        and _requested_appointment_specialty(text)
+    )
+
+
 def _is_appointment_list_request(text: str) -> bool:
     """Repère les demandes de liste sans confondre une question de procédure."""
     normalized = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
@@ -762,6 +786,38 @@ def _run_agent_impl(
         if not payload.get("ok"):
             return _finish(payload.get("error", "Impossible de retrouver ce patient."), stream_final)
         return _finish(_format_patient_search(payload.get("items", [])), stream_final)
+    if user.get("role") == "secretaire" and _is_patient_appointments_by_specialty_request(text):
+        payload = FUNCTIONS["list_appointments"](user)
+        update_from_tool(context, user, "list_appointments", {}, payload)
+        if not payload.get("ok"):
+            return _finish(payload.get("error", "Impossible de lire les rendez-vous."), stream_final)
+        specialty = _requested_appointment_specialty(text)
+        assert specialty is not None
+        specialty_key, specialty_label = specialty
+        patients = []
+        seen_patient_ids = set()
+        for item in payload.get("items", []):
+            if (
+                item.get("status") != "active"
+                or _normalize_intent_text(item.get("specialty", "")) != specialty_key
+                or item.get("patient_id") in seen_patient_ids
+            ):
+                continue
+            seen_patient_ids.add(item.get("patient_id"))
+            details = item.get("full_name", "Patient")
+            if item.get("start_at"):
+                details += f" — {_format_datetime(item['start_at'])}"
+            if item.get("doctor_name"):
+                details += f" — {item['doctor_name']}"
+            patients.append(details)
+        if not patients:
+            answer = f"Aucun patient n’a de rendez-vous actif en {specialty_label}."
+        else:
+            answer = f"Patients ayant un rendez-vous actif en {specialty_label} :\n" + "\n".join(
+                f"- {patient}" for patient in patients
+            )
+        return _finish(answer, stream_final)
+
     if user.get("role") == "secretaire" and _is_appointment_count_request(text):
         payload = FUNCTIONS["list_appointments"](user)
         update_from_tool(context, user, "list_appointments", {}, payload)

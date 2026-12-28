@@ -302,7 +302,7 @@ def restore_conversation(user: dict, conversation_id: int) -> dict:
             if row is None or row["deleted_at"] is None:
                 return _not_found()
             db.execute(
-                "UPDATE conversations SET deleted_at=NULL,archived_at=NULL,updated_at=? WHERE id=? AND user_id=? AND deleted_at IS NOT NULL",
+                "UPDATE conversations SET deleted_at=NULL,updated_at=? WHERE id=? AND user_id=? AND deleted_at IS NOT NULL",
                 (_now(), args.conversation_id, user_id),
             )
         return {"ok": True}

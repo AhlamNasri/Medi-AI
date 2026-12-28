@@ -29,11 +29,11 @@ def test_restore_from_trash_clears_archive_and_keeps_messages(tmp_path, monkeypa
     opened = open_conversation(user, conversation_id)
     assert opened["ok"]
     assert opened["conversation"]["deleted_at"] is None
-    assert opened["conversation"]["archived_at"] is None
+    assert opened["conversation"]["archived_at"] is not None
     assert [message["content"] for message in opened["messages"]] == [
         "Question conservée",
         "Réponse conservée",
     ]
-    assert [item["id"] for item in list_conversations(user, section="active")["items"]] == [conversation_id]
-    assert not list_conversations(user, section="archive")["items"]
+    assert not list_conversations(user, section="active")["items"]
+    assert [item["id"] for item in list_conversations(user, section="archive")["items"]] == [conversation_id]
     assert not list_conversations(user, section="trash")["items"]

@@ -81,6 +81,39 @@ def test_secretary_counts_active_appointments_for_specialty(tmp_path, monkeypatc
     assert result["answer"] == "Le cardiologue a 2 rendez-vous actifs."
 
 
+def test_secretary_lists_patients_with_appointments_in_requested_specialty(tmp_path, monkeypatch):
+    user = _secretary(tmp_path, monkeypatch)
+    monkeypatch.setitem(
+        agent_loop.FUNCTIONS,
+        "list_appointments",
+        lambda session: {
+            "ok": True,
+            "items": [
+                {"id": 1, "patient_id": 1, "full_name": "Amine Démo", "start_at": "2026-12-28T09:00:00", "status": "active", "specialty": "médecine générale", "doctor_name": "Dr Karim"},
+                {"id": 2, "patient_id": 2, "full_name": "Sara Démo", "start_at": "2026-12-28T10:00:00", "status": "active", "specialty": "médecine générale", "doctor_name": "Dr Karim"},
+                {"id": 3, "patient_id": 1, "full_name": "Amine Démo", "start_at": "2026-12-28T11:00:00", "status": "active", "specialty": "médecine générale", "doctor_name": "Dr Karim"},
+                {"id": 4, "patient_id": 3, "full_name": "Lina Démo", "start_at": "2026-12-28T12:00:00", "status": "cancelled", "specialty": "médecine générale", "doctor_name": "Dr Karim"},
+                {"id": 5, "patient_id": 4, "full_name": "Youssef Démo", "start_at": "2026-12-28T13:00:00", "status": "active", "specialty": "cardiologie", "doctor_name": "Dr Leila"},
+            ],
+        },
+    )
+    monkeypatch.setitem(
+        agent_loop.FUNCTIONS,
+        "search_documents",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("pas de RAG")),
+    )
+
+    result = agent_loop.run_agent(
+        user, "Quels patients ont un rendez-vous en médecine générale ?", NoCallLLM(), context={}
+    )
+
+    assert "Patients ayant un rendez-vous actif en médecine générale" in result["answer"]
+    assert result["answer"].count("Amine Démo") == 1
+    assert "Sara Démo" in result["answer"]
+    assert "Lina Démo" not in result["answer"]
+    assert "Youssef Démo" not in result["answer"]
+
+
 def test_document_citations_are_presented_once_in_a_readable_footer():
     raw = (
         "[tarifs.md, Consultations] Cardiologie : 350 dirhams.\n"

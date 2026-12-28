@@ -83,6 +83,160 @@ def leave_conversation_if_active(conversation_id):
     st.session_state.pending_action = None
     st.session_state.secretary_pending_action = None
 
+
+def render_conversation_sidebar(user):
+    """Affiche l’historique de conversations dans la page Assistant."""
+    from src.tools.conversations import list_conversations
+
+    with st.sidebar:
+        if user["role"] == "secretaire":
+            if st.button("← Espace secrétaire", key="back_to_secretary", use_container_width=True):
+                st.session_state.secretary_page = "workspace"
+                st.rerun()
+        st.subheader("Conversations")
+        if st.button("Nouvelle conversation", key="new_conversation", use_container_width=True):
+            created = start_conversation(user)
+            if created.get("ok"):
+                st.rerun()
+            st.error(created.get("error", "Impossible de créer la conversation."))
+
+        active = list_conversations(user, section="active")
+        visible_active = [item for item in active.get("items", []) if item.get("message_count", 0) > 0]
+        if not active.get("ok"):
+            st.error(active.get("error", "Impossible de charger les conversations."))
+        elif not visible_active:
+            st.caption("Vos conversations apparaîtront ici après votre premier message.")
+        for conversation in visible_active:
+            updated = conversation["updated_at"]
+            date_label = f"{french_date(updated[:10])} · {updated[11:16]}"
+            if st.button(
+                conversation["title"],
+                key=f"open_conversation_{conversation['id']}",
+                use_container_width=True,
+                type="primary" if conversation["id"] == st.session_state.current_conversation_id else "secondary",
+            ):
+                opened = activate_conversation(user, conversation["id"])
+                if opened.get("ok"):
+                    st.rerun()
+                st.error(opened.get("error", "Impossible d’ouvrir cette conversation."))
+            st.caption(date_label)
+            archive_col, trash_col = st.columns(2)
+            if archive_col.button("Archiver", key=f"archive_conversation_{conversation['id']}", use_container_width=True):
+                outcome = archive_conversation(user, conversation["id"])
+                if outcome.get("ok"):
+                    leave_conversation_if_active(conversation["id"])
+                    st.rerun()
+                st.error(outcome.get("error", "Impossible d’archiver la conversation."))
+            if trash_col.button("Supprimer", key=f"trash_conversation_{conversation['id']}", use_container_width=True):
+                outcome = trash_conversation(user, conversation["id"])
+                if outcome.get("ok"):
+                    leave_conversation_if_active(conversation["id"])
+                    st.rerun()
+                st.error(outcome.get("error", "Impossible de déplacer la conversation dans la corbeille."))
+
+        with st.expander("Archives"):
+            archived = list_conversations(user, section="archive")
+            if not archived.get("ok"):
+                st.error(archived.get("error", "Impossible de charger les archives."))
+            elif not archived.get("items"):
+                st.caption("Aucune conversation archivée.")
+            else:
+                for conversation in archived["items"]:
+                    if st.button(
+                        conversation["title"],
+                        key=f"open_archived_conversation_{conversation['id']}",
+                        use_container_width=True,
+                    ):
+                        outcome = unarchive_conversation(user, conversation["id"])
+                        if outcome.get("ok"):
+                            activated = activate_conversation(user, conversation["id"])
+                            if activated.get("ok"):
+                                st.rerun()
+                        st.error(outcome.get("error", "Impossible de rouvrir cette conversation."))
+                    st.caption(f"Archivée le {french_date(conversation['archived_at'][:10])}")
+                    unarchive_col, archived_trash_col = st.columns(2)
+                    if unarchive_col.button("Désarchiver", key=f"unarchive_conversation_{conversation['id']}", use_container_width=True):
+                        outcome = unarchive_conversation(user, conversation["id"])
+                        if outcome.get("ok"):
+                            st.rerun()
+                        st.error(outcome.get("error", "Impossible de désarchiver la conversation."))
+                    if archived_trash_col.button("Supprimer", key=f"trash_archived_conversation_{conversation['id']}", use_container_width=True):
+                        outcome = trash_conversation(user, conversation["id"])
+                        if outcome.get("ok"):
+                            leave_conversation_if_active(conversation["id"])
+                            st.rerun()
+                        st.error(outcome.get("error", "Impossible de déplacer la conversation dans la corbeille."))
+
+        with st.expander("Corbeille"):
+            trashed = list_conversations(user, section="trash")
+            if not trashed.get("ok"):
+                st.error(trashed.get("error", "Impossible de charger la corbeille."))
+            elif not trashed.get("items"):
+                st.caption("La corbeille est vide.")
+            else:
+                for conversation in trashed["items"]:
+                    st.caption(conversation["title"])
+                    restore_col, delete_col = st.columns(2)
+                    if restore_col.button("Restaurer", key=f"restore_conversation_{conversation['id']}", use_container_width=True):
+                        outcome = restore_conversation(user, conversation["id"])
+                        if outcome.get("ok"):
+                            unarchive_conversation(user, conversation["id"])
+                            activated = activate_conversation(user, conversation["id"])
+                            if activated.get("ok") and user["role"] == "secretaire":
+                                st.session_state.secretary_page = "assistant"
+                            st.rerun()
+                        st.error(outcome.get("error", "Impossible de restaurer la conversation."))
+                    if delete_col.button("Supprimer définitivement", key=f"request_delete_conversation_{conversation['id']}", use_container_width=True):
+                        st.session_state.conversation_pending_delete = {"kind": "one", "id": conversation["id"]}
+                        st.rerun()
+            if st.button("Vider la corbeille", key="request_empty_trash", use_container_width=True):
+                st.session_state.conversation_pending_delete = {"kind": "all"}
+                st.rerun()
+
+        pending_delete = st.session_state.get("conversation_pending_delete")
+        if pending_delete:
+            if pending_delete.get("kind") == "all":
+                st.warning("Confirmez-vous la suppression définitive de toutes les conversations de la corbeille ? Les messages et contextes seront effacés.")
+            else:
+                st.warning("Confirmez-vous la suppression définitive de cette conversation ? Ses messages et son contexte seront effacés.")
+            confirm_col, cancel_col = st.columns(2)
+            if confirm_col.button("Confirmer la suppression", key="confirm_conversation_delete", use_container_width=True):
+                if pending_delete.get("kind") == "all":
+                    outcome = empty_trash(user)
+                else:
+                    outcome = delete_conversation_permanently(user, pending_delete["id"])
+                if outcome.get("ok"):
+                    if pending_delete.get("kind") == "one":
+                        leave_conversation_if_active(pending_delete["id"])
+                    st.session_state.conversation_pending_delete = None
+                    st.rerun()
+                st.error(outcome.get("error", "Impossible de supprimer les conversations."))
+            if cancel_col.button("Annuler", key="cancel_conversation_delete", use_container_width=True):
+                st.session_state.conversation_pending_delete = None
+                st.rerun()
+
+        rename_key = f"rename_title_{st.session_state.current_conversation_id}"
+        with st.form(f"rename_conversation_{st.session_state.current_conversation_id}", clear_on_submit=True):
+            st.text_input(
+                "Renommer la conversation",
+                key=rename_key,
+                placeholder=st.session_state.get("conversation_title", ""),
+                max_chars=120,
+            )
+            st.form_submit_button(
+                "Renommer",
+                on_click=rename_active_conversation,
+                args=(user, rename_key),
+                use_container_width=True,
+            )
+        rename_feedback = st.session_state.pop("conversation_rename_feedback", None)
+        if rename_feedback:
+            st.success(rename_feedback) if rename_feedback == "Titre mis à jour." else st.error(rename_feedback)
+        st.divider()
+        if st.button("Se déconnecter", key="assistant_logout", use_container_width=True):
+            st.session_state.clear()
+            st.rerun()
+
 def french_date(value):
     """Formate une date ISO en français sans dépendre de la locale système."""
     from datetime import datetime
@@ -151,176 +305,31 @@ else:
         st.session_state.dialogue_context = ensure_context(
             st.session_state.get("dialogue_context"), user
         )
-    role_labels = {"patient": "Patient", "secretaire": "Secrétaire", "medecin": "Médecin"}
     examples = {
-        "patient": ["Quel est le prix de la consultation de cardiologie ?", "Quels créneaux sont disponibles en cardiologie ?", "Montre mes rendez-vous"],
         "secretaire": ["Montre les rendez-vous", "Recherche le patient Amine Exemple", "Quels créneaux sont disponibles ?"],
-        "medecin": ["Résume le dossier médical du patient 1", "Montre mes rendez-vous"],
     }
-    with st.sidebar:
-        st.subheader(f"Espace {role_labels.get(user['role'], 'clinique')}")
-        st.caption(f"Connecté en tant que {user['username']}")
-        st.write("Questions fréquentes")
-        for question in examples.get(user["role"], []):
-            st.button(question, key=f"q_{question}", use_container_width=True,
-                      on_click=st.session_state.__setitem__, args=("quick", question))
-        st.divider()
-        st.subheader("Conversations")
-        if st.button("Nouvelle conversation", key="new_conversation", use_container_width=True):
-            created = start_conversation(user)
-            if created.get("ok"):
-                st.rerun()
-            st.error(created.get("error", "Impossible de créer la conversation."))
-        search_text = st.text_input(
-            "Rechercher une conversation",
-            key=f"conversation_search_{user['id']}",
-            placeholder="Titre ou texte d’un message",
-        )
-        conversation_list = list_conversations(user, section="active", query=search_text)
-        if not conversation_list.get("ok"):
-            st.error(conversation_list.get("error", "Impossible de charger les conversations."))
-        elif not conversation_list.get("items"):
-            st.caption("Aucune conversation trouvée.")
-        else:
-            for conversation in conversation_list["items"]:
-                # Un fil vide n’a pas encore de premier message pour son titre.
-                if conversation.get("message_count", 0) == 0:
-                    continue
-                updated = conversation["updated_at"]
-                date_label = f"{french_date(updated[:10])} · {updated[11:16]}"
-                if st.button(
-                    conversation["title"],
-                    key=f"open_conversation_{conversation['id']}",
-                    use_container_width=True,
-                    type="primary" if conversation["id"] == st.session_state.current_conversation_id else "secondary",
-                ):
-                    opened = activate_conversation(user, conversation["id"])
-                    if opened.get("ok"):
-                        st.rerun()
-                    st.error(opened.get("error", "Impossible d’ouvrir cette conversation."))
-                st.caption(date_label)
-                archive_col, trash_col = st.columns(2)
-                if archive_col.button("Archiver", key=f"archive_conversation_{conversation['id']}", use_container_width=True):
-                    outcome = archive_conversation(user, conversation["id"])
-                    if outcome.get("ok"):
-                        leave_conversation_if_active(conversation["id"])
-                        st.rerun()
-                    st.error(outcome.get("error", "Impossible d’archiver la conversation."))
-                if trash_col.button("Supprimer", key=f"trash_conversation_{conversation['id']}", use_container_width=True):
-                    outcome = trash_conversation(user, conversation["id"])
-                    if outcome.get("ok"):
-                        leave_conversation_if_active(conversation["id"])
-                        st.rerun()
-                    st.error(outcome.get("error", "Impossible de déplacer la conversation dans la corbeille."))
-
-        with st.expander("Archives"):
-            archived = list_conversations(user, section="archive", query=search_text)
-            if not archived.get("ok"):
-                st.error(archived.get("error", "Impossible de charger les archives."))
-            elif not archived.get("items"):
-                st.caption("Aucune conversation archivée.")
-            else:
-                for conversation in archived["items"]:
-                    if st.button(
-                        conversation["title"],
-                        key=f"open_archived_conversation_{conversation['id']}",
-                        use_container_width=True,
-                    ):
-                        outcome = unarchive_conversation(user, conversation["id"])
-                        if outcome.get("ok"):
-                            activated = activate_conversation(user, conversation["id"])
-                            if activated.get("ok"):
-                                st.rerun()
-                        st.error(outcome.get("error", "Impossible de rouvrir cette conversation."))
-                    st.caption(f"Archivée le {french_date(conversation['archived_at'][:10])}")
-                    unarchive_col, archived_trash_col = st.columns(2)
-                    if unarchive_col.button("Désarchiver", key=f"unarchive_conversation_{conversation['id']}", use_container_width=True):
-                        outcome = unarchive_conversation(user, conversation["id"])
-                        if outcome.get("ok"):
-                            st.rerun()
-                        st.error(outcome.get("error", "Impossible de désarchiver la conversation."))
-                    if archived_trash_col.button("Supprimer", key=f"trash_archived_conversation_{conversation['id']}", use_container_width=True):
-                        outcome = trash_conversation(user, conversation["id"])
-                        if outcome.get("ok"):
-                            leave_conversation_if_active(conversation["id"])
-                            st.rerun()
-                        st.error(outcome.get("error", "Impossible de déplacer la conversation dans la corbeille."))
-
-        with st.expander("Corbeille"):
-            trashed = list_conversations(user, section="trash", query=search_text)
-            if not trashed.get("ok"):
-                st.error(trashed.get("error", "Impossible de charger la corbeille."))
-            elif not trashed.get("items"):
-                st.caption("La corbeille est vide.")
-            else:
-                for conversation in trashed["items"]:
-                    st.caption(conversation["title"])
-                    restore_col, delete_col = st.columns(2)
-                    if restore_col.button("Restaurer", key=f"restore_conversation_{conversation['id']}", use_container_width=True):
-                        outcome = restore_conversation(user, conversation["id"])
-                        if outcome.get("ok"):
-                            activated = activate_conversation(user, conversation["id"])
-                            if activated.get("ok") and user["role"] == "secretaire":
-                                st.session_state.secretary_page = "assistant"
-                            st.rerun()
-                        st.error(outcome.get("error", "Impossible de restaurer la conversation."))
-                    if delete_col.button("Supprimer définitivement", key=f"request_delete_conversation_{conversation['id']}", use_container_width=True):
-                        st.session_state.conversation_pending_delete = {"kind": "one", "id": conversation["id"]}
-                        st.rerun()
-            if st.button("Vider la corbeille", key="request_empty_trash", use_container_width=True):
-                st.session_state.conversation_pending_delete = {"kind": "all"}
-                st.rerun()
-
-        pending_delete = st.session_state.get("conversation_pending_delete")
-        if pending_delete:
-            if pending_delete.get("kind") == "all":
-                st.warning("Confirmez-vous la suppression définitive de toutes les conversations de la corbeille ? Les messages et contextes seront effacés.")
-            else:
-                st.warning("Confirmez-vous la suppression définitive de cette conversation ? Ses messages et son contexte seront effacés.")
-            confirm_col, cancel_col = st.columns(2)
-            if confirm_col.button("Confirmer la suppression", key="confirm_conversation_delete", use_container_width=True):
-                if pending_delete.get("kind") == "all":
-                    outcome = empty_trash(user)
-                else:
-                    outcome = delete_conversation_permanently(user, pending_delete["id"])
-                if outcome.get("ok"):
-                    if pending_delete.get("kind") == "one":
-                        leave_conversation_if_active(pending_delete["id"])
-                    st.session_state.conversation_pending_delete = None
-                    st.rerun()
-                st.error(outcome.get("error", "Impossible de supprimer les conversations."))
-            if cancel_col.button("Annuler", key="cancel_conversation_delete", use_container_width=True):
-                st.session_state.conversation_pending_delete = None
-                st.rerun()
-        current_title = st.session_state.get("conversation_title", "")
-        rename_key = f"rename_title_{st.session_state.current_conversation_id}"
-        with st.form(f"rename_conversation_{st.session_state.current_conversation_id}", clear_on_submit=True):
-            st.text_input(
-                "Renommer la conversation",
-                key=rename_key,
-                placeholder=current_title,
-                max_chars=120,
-            )
-            st.form_submit_button(
-                "Renommer",
-                on_click=rename_active_conversation,
-                args=(user, rename_key),
-                use_container_width=True,
-            )
-        rename_feedback = st.session_state.pop("conversation_rename_feedback", None)
-        if rename_feedback:
-            if rename_feedback == "Titre mis à jour.":
-                st.success(rename_feedback)
-            else:
-                st.error(rename_feedback)
-        st.divider()
-        if st.button("Se déconnecter", use_container_width=True):
-            st.session_state.clear()
-            st.rerun()
-    secretary_assistant_tab = None
     if user["role"] == "secretaire":
-        secretary_assistant_tab, dashboard_tab, planning_tab, patients_tab, reminders_tab = st.tabs(
-            ["Assistant", "Tableau de bord", "Planning", "Patients", "Rappels"]
+        st.session_state.setdefault("secretary_page", "workspace")
+    is_secretary_workspace = (
+        user["role"] == "secretaire"
+        and st.session_state.get("secretary_page", "workspace") == "workspace"
+    )
+    if is_secretary_workspace:
+        with st.sidebar:
+            if st.button("Se déconnecter", key="workspace_logout", use_container_width=True):
+                st.session_state.clear()
+                st.rerun()
+    else:
+        render_conversation_sidebar(user)
+    secretary_assistant_tab = None
+    if user["role"] == "secretaire" and is_secretary_workspace:
+        st.subheader("Espace secrétaire")
+        st.caption("Gérez le planning, les patients et les rappels depuis cet espace.")
+        if st.button("Assistant", key="enter_secretary_assistant", type="primary", icon="💬"):
+            st.session_state.secretary_page = "assistant"
+            st.rerun()
+        dashboard_tab, planning_tab, patients_tab, reminders_tab = st.tabs(
+            ["Tableau de bord", "Planning", "Patients", "Rappels"]
         )
         with dashboard_tab:
             from src.tools.secretary import get_secretary_dashboard
@@ -676,83 +685,96 @@ else:
                                 f"demain à {appointment_time} avec {reminder['doctor_name']} à la Clinique Al Amal."
                             )
                             st.code(message, language=None)
-    if "messages" not in st.session_state: st.session_state.messages = []
-    chat_container = secretary_assistant_tab if secretary_assistant_tab is not None else nullcontext()
-    with chat_container:
-        if not st.session_state.messages and "quick" not in st.session_state:
-            st.write("Bonjour 👋 Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
-        for item in st.session_state.messages:
-            with st.chat_message(item["role"]):
-                content = item["content"]
-                if item["role"] == "assistant" and re.search(r"\[[^\[\]\n]+,\s*[^\[\]\n]+\]", content):
-                    content = format_document_answer(content)
-                st.markdown(content)
-        typed = st.chat_input("Posez une question ou demandez un rendez-vous")
-        prompt = st.session_state.pop("quick", None) or typed
-        if prompt:
-            from src.tools.conversations import append_message
-
-            stored = append_message(user, st.session_state.current_conversation_id, "user", prompt)
-            if not stored.get("ok"):
-                st.error(stored.get("error", "Impossible d’enregistrer le message."))
-            else:
-                st.session_state.conversation_title = stored["title"]
-                previous_messages = list(st.session_state.messages)
-                st.session_state.messages.append({"role":"user","content":prompt})
-                with st.chat_message("user"): st.markdown(prompt)
-                with st.chat_message("assistant"):
-                    with st.spinner("Medi AI réfléchit…"):
-                        result = run_agent(
-                            user,
-                            prompt,
-                            stream_final=True,
-                            history=previous_messages,
-                            context=st.session_state.dialogue_context,
-                        )
-                        if result.get("stream"):
-                            if result.get("response_kind") == "document":
-                                raw_answer = "".join(result["stream"])
-                                answer = format_document_answer(raw_answer, result.get("sources"))
-                                st.markdown(answer)
-                            else:
-                                answer = st.write_stream(result["stream"])
-                        else:
-                            answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
-                            if result.get("response_kind") == "document":
-                                answer = format_document_answer(answer, result.get("sources"))
-                            st.markdown(answer)
-                        assistant_saved = append_message(
-                            user, st.session_state.current_conversation_id, "assistant", answer
-                        )
-                        if assistant_saved.get("ok"):
-                            st.session_state.messages.append({"role":"assistant","content":answer})
-                        else:
-                            st.error(assistant_saved.get("error", "Impossible d’enregistrer la réponse."))
-                        saved_context = save_active_context(user)
-                        if not saved_context.get("ok"):
-                            st.error(saved_context.get("error", "Impossible d’enregistrer le contexte."))
-                        if result.get("pending"):
-                            st.session_state.pending_action = result["pending"]
-        if st.session_state.get("pending_action"):
-            summary = confirmation_summary(st.session_state.dialogue_context, user, st.session_state.pending_action)
-            st.warning(f"Confirmez-vous cette modification : {summary} ?")
-            col1, col2 = st.columns(2)
-            if col1.button("Confirmer", key="confirm_change"):
-                outcome = execute_change(user, st.session_state.pending_action)
-                update_after_confirmation(st.session_state.dialogue_context, st.session_state.pending_action, outcome)
-                message = outcome.get("message", outcome.get("error", "Action terminée"))
+    if not is_secretary_workspace:
+        if "messages" not in st.session_state: st.session_state.messages = []
+        chat_container = nullcontext()
+        with chat_container:
+            if user["role"] == "secretaire" and not st.session_state.messages:
+                st.subheader("Assistant secrétaire")
+                st.caption("Posez une question sur les rendez-vous, les patients ou les documents de la clinique.")
+                suggestion_columns = st.columns(3)
+                for index, question in enumerate(examples["secretaire"]):
+                    if suggestion_columns[index].button(
+                        question,
+                        key=f"assistant_suggestion_{index}",
+                        use_container_width=True,
+                    ):
+                        st.session_state.quick = question
+                        st.rerun()
+            if not st.session_state.messages and "quick" not in st.session_state:
+                st.write("Bonjour 👋 Écrivez votre question en bas, ou choisissez-en une dans le menu à gauche.")
+            for item in st.session_state.messages:
+                with st.chat_message(item["role"]):
+                    content = item["content"]
+                    if item["role"] == "assistant" and re.search(r"\[[^\[\]\n]+,\s*[^\[\]\n]+\]", content):
+                        content = format_document_answer(content)
+                    st.markdown(content)
+            typed = st.chat_input("Posez une question ou demandez un rendez-vous")
+            prompt = st.session_state.pop("quick", None) or typed
+            if prompt:
                 from src.tools.conversations import append_message
-                appended = append_message(user, st.session_state.current_conversation_id, "assistant", message)
-                if appended.get("ok"):
-                    st.session_state.messages.append({"role":"assistant","content":message})
-                save_active_context(user)
-                del st.session_state.pending_action
-                st.rerun()
-            if col2.button("Annuler", key="decline_change"):
-                st.session_state.dialogue_context["pending_detail"] = None
-                save_active_context(user)
-                del st.session_state.pending_action
-                st.info("Action abandonnée.")
+
+                stored = append_message(user, st.session_state.current_conversation_id, "user", prompt)
+                if not stored.get("ok"):
+                    st.error(stored.get("error", "Impossible d’enregistrer le message."))
+                else:
+                    st.session_state.conversation_title = stored["title"]
+                    previous_messages = list(st.session_state.messages)
+                    st.session_state.messages.append({"role":"user","content":prompt})
+                    with st.chat_message("user"): st.markdown(prompt)
+                    with st.chat_message("assistant"):
+                        with st.spinner("Medi AI réfléchit…"):
+                            result = run_agent(
+                                user,
+                                prompt,
+                                stream_final=True,
+                                history=previous_messages,
+                                context=st.session_state.dialogue_context,
+                            )
+                            if result.get("stream"):
+                                if result.get("response_kind") == "document":
+                                    raw_answer = "".join(result["stream"])
+                                    answer = format_document_answer(raw_answer, result.get("sources"))
+                                    st.markdown(answer)
+                                else:
+                                    answer = st.write_stream(result["stream"])
+                            else:
+                                answer = result.get("answer") or ("Une confirmation est nécessaire." if result.get("pending") else result.get("error", "Aucune réponse."))
+                                if result.get("response_kind") == "document":
+                                    answer = format_document_answer(answer, result.get("sources"))
+                                st.markdown(answer)
+                            assistant_saved = append_message(
+                                user, st.session_state.current_conversation_id, "assistant", answer
+                            )
+                            if assistant_saved.get("ok"):
+                                st.session_state.messages.append({"role":"assistant","content":answer})
+                            else:
+                                st.error(assistant_saved.get("error", "Impossible d’enregistrer la réponse."))
+                            saved_context = save_active_context(user)
+                            if not saved_context.get("ok"):
+                                st.error(saved_context.get("error", "Impossible d’enregistrer le contexte."))
+                            if result.get("pending"):
+                                st.session_state.pending_action = result["pending"]
+            if st.session_state.get("pending_action"):
+                summary = confirmation_summary(st.session_state.dialogue_context, user, st.session_state.pending_action)
+                st.warning(f"Confirmez-vous cette modification : {summary} ?")
+                col1, col2 = st.columns(2)
+                if col1.button("Confirmer", key="confirm_change"):
+                    outcome = execute_change(user, st.session_state.pending_action)
+                    update_after_confirmation(st.session_state.dialogue_context, st.session_state.pending_action, outcome)
+                    message = outcome.get("message", outcome.get("error", "Action terminée"))
+                    from src.tools.conversations import append_message
+                    appended = append_message(user, st.session_state.current_conversation_id, "assistant", message)
+                    if appended.get("ok"):
+                        st.session_state.messages.append({"role":"assistant","content":message})
+                    save_active_context(user)
+                    del st.session_state.pending_action
+                    st.rerun()
+                if col2.button("Annuler", key="decline_change"):
+                    st.session_state.dialogue_context["pending_detail"] = None
+                    save_active_context(user)
+                    del st.session_state.pending_action
+                    st.info("Action abandonnée.")
     if user["role"] == "medecin":
         st.divider()
         st.subheader("Compte rendu dicté")
