@@ -180,6 +180,9 @@ else:
             st.caption("Aucune conversation trouvée.")
         else:
             for conversation in conversation_list["items"]:
+                # Un fil vide n’a pas encore de premier message pour son titre.
+                if conversation.get("message_count", 0) == 0:
+                    continue
                 updated = conversation["updated_at"]
                 date_label = f"{french_date(updated[:10])} · {updated[11:16]}"
                 if st.button(
@@ -310,8 +313,8 @@ else:
             st.rerun()
     secretary_assistant_tab = None
     if user["role"] == "secretaire":
-        dashboard_tab, planning_tab, patients_tab, reminders_tab, secretary_assistant_tab = st.tabs(
-            ["Tableau de bord", "Planning", "Patients", "Rappels", "Assistant"]
+        secretary_assistant_tab, dashboard_tab, planning_tab, patients_tab, reminders_tab = st.tabs(
+            ["Assistant", "Tableau de bord", "Planning", "Patients", "Rappels"]
         )
         with dashboard_tab:
             from src.tools.secretary import get_secretary_dashboard
