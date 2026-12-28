@@ -117,6 +117,39 @@ def test_staff_patient_search_and_privacy_filter_follow_role(tmp_path, monkeypat
     assert safety_response("Liste des patients", "secretaire") is None
     assert safety_response("Comment consulter les horaires et quels documents pour mon dossier ?", "patient") is None
 
+
+def test_doctor_chat_routes_patient_list_and_numeric_lookup_without_rag(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    doctor = authenticate("medecin1", "demo123")
+
+    class NoCallLLM:
+        def chat(self, *args, **kwargs):
+            raise AssertionError("Ces demandes doivent être routées vers les outils métier.")
+
+    listed = run_agent(doctor, "Quels sont mes patients ?", llm=NoCallLLM())
+    assert listed["ok"] and "votre agenda" in listed["answer"]
+    assert "patient n°" in listed["answer"]
+
+    found = run_agent(doctor, "Recherche le patient 1", llm=NoCallLLM())
+    assert found["ok"] and "patient n° 1" in found["answer"]
+
+
+def test_english_greeting_does_not_trigger_document_search(monkeypatch):
+    import src.agent.loop as agent_loop
+
+    monkeypatch.setitem(
+        agent_loop.FUNCTIONS,
+        "search_documents",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("greeting sent to RAG")),
+    )
+
+    class GreetingLLM:
+        def chat(self, messages, tools=None):
+            return {"message": {"content": "Bonjour, comment puis-je vous aider ?"}}
+
+    result = run_agent({"id": 7, "role": "medecin"}, "hey", llm=GreetingLLM())
+    assert result["ok"] and result["answer"].startswith("Bonjour")
+
 def test_reports_use_staff_patient_picker_confirmation_idempotency_audit_and_summary(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
     from src.tools.records import search_patients
@@ -294,7 +327,8 @@ def test_record_request_routes_directly_to_role_checked_tool(tmp_path, monkeypat
     assert "palpitations" in allowed["answer"]
     assert "ECG de repos décrit comme normal" in allowed["answer"]
     assert "avis cardiologique est demandé" in allowed["answer"]
-    assert "Note fictive de démonstration" not in allowed["answer"]
+    assert "Note fictive de démonstration" in allowed["answer"]
+    assert "Aucun diagnostic n'est posé" in allowed["answer"]
     assert "Dossier fictif de démonstration" not in allowed["answer"]
     assert "Sources :" not in allowed["answer"]
     assert denied["ok"] and "médecin" in denied["answer"]
@@ -351,17 +385,48 @@ def test_agent_tool_call_returns_database_availability(tmp_path, monkeypatch):
 def test_doctor_agenda_is_formatted_in_french(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
     doctor=authenticate("medecin1","demo123")
-    class AgendaLLM:
-        def chat(self, messages, tools=None):
-            if messages[-1]["role"] == "user":
-                return {"message":{"content":"", "tool_calls":[{"function":{"name":"list_appointments","arguments":{}}}]}}
-            return {"message":{"content":"Votre agenda :\n- 25 décembre 2026 à 09 h 00 — Amine Exemple, consultation de suivi, confirmé (RDV n° 1)","tool_calls":[]}}
-    result=run_agent(doctor,"Montre mes rendez-vous",AgendaLLM())
+    class NoCallLLM:
+        def chat(self, *args, **kwargs):
+            raise AssertionError("L'agenda doit être formaté depuis SQLite.")
+    result=run_agent(doctor,"Montre mes rendez-vous",NoCallLLM())
     assert result["ok"]
-    assert result["answer"].startswith("Votre agenda :")
+    assert result["answer"].startswith("Vos prochains rendez-vous :")
     assert "2026-" not in result["answer"]
-    assert "confirmé" in result["answer"]
-    assert "patient" not in result["answer"].lower()
+    assert "consultation de suivi" in result["answer"]
+    assert "Amine Exemple" in result["answer"]
+
+
+def test_doctor_demo_agenda_uses_database_and_only_lists_upcoming_active_items(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    doctor = authenticate("medecin1", "demo123")
+
+    class NoCallLLM:
+        def chat(self, *args, **kwargs):
+            raise AssertionError("L'agenda de démonstration doit venir directement de SQLite.")
+
+    result = run_agent(doctor, "Montre mes rendez-vous", NoCallLLM())
+    assert result["ok"]
+    assert result["answer"].startswith("Vos prochains rendez-vous :")
+    assert "décembre" in result["answer"] or "janvier" in result["answer"]
+    assert "Amine Exemple" in result["answer"]
+    assert "Aujourd'hui" not in result["answer"]
+    assert "Docteur Karim" not in result["answer"]
+
+
+def test_doctor_demo_record_summary_comes_from_database_without_llm(tmp_path, monkeypatch):
+    setup_db(tmp_path, monkeypatch)
+    doctor = authenticate("medecin1", "demo123")
+
+    class NoCallLLM:
+        def chat(self, *args, **kwargs):
+            raise AssertionError("Le résumé doit reprendre les entrées réelles du dossier.")
+
+    result = run_agent(doctor, "Résume le dossier médical du patient 1", NoCallLLM())
+    assert result["ok"]
+    assert "(3 notes)" in result["answer"]
+    assert "palpitations" in result["answer"]
+    assert "ECG" in result["answer"]
+    assert "Il n'y a pas de comptes rendus récents" not in result["answer"]
 
 def test_seed_patient_one_history_is_realistic_and_idempotent(tmp_path, monkeypatch):
     setup_db(tmp_path, monkeypatch)
@@ -428,14 +493,16 @@ def test_ecg_preparation_uses_only_document_supported_facts():
                 return {"message":{"content":"", "tool_calls":[{"function":{"name":"search_documents","arguments":{"query":"Comment se préparer à un ECG ?"}}}]}}
             role_context = messages[0]["content"]
             if "medecin" in role_context:
-                return {"message":{"content":"Vous pouvez indiquer au patient : portez des vêtements faciles à retirer du haut du corps et évitez la crème sur le torse. L'examen est indolore. [preparation_ecg.md, Le jour du rendez-vous]", "tool_calls":[]}}
+                return {"message":{"content":"Vous pouvez indiquer au patient : portez des vêtements faciles à retirer du haut du corps, évitez la crème sur le torse, présentez l'ordonnance et arrivez dix minutes avant. L'examen est indolore. [preparation_ecg.md, Le jour du rendez-vous]", "tool_calls":[]}}
             if "secretaire" in role_context:
-                return {"message":{"content":"Consignes à transmettre au patient : portez des vêtements faciles à retirer du haut du corps et évitez la crème sur le torse. [preparation_ecg.md, Le jour du rendez-vous]", "tool_calls":[]}}
-            return {"message":{"content":"Pour un ECG, portez des vêtements faciles à retirer du haut du corps et évitez la crème sur le torse. L'examen est indolore. [preparation_ecg.md, Le jour du rendez-vous]", "tool_calls":[]}}
+                return {"message":{"content":"Consignes à transmettre au patient : portez des vêtements faciles à retirer du haut du corps, évitez la crème sur le torse, présentez l'ordonnance et arrivez dix minutes avant. [preparation_ecg.md, Le jour du rendez-vous]", "tool_calls":[]}}
+            return {"message":{"content":"Pour un ECG, portez des vêtements faciles à retirer du haut du corps, évitez la crème sur le torse, présentez l'ordonnance et arrivez dix minutes avant. L'examen est indolore. [preparation_ecg.md, Le jour du rendez-vous]", "tool_calls":[]}}
     result=run_agent({"id":1,"role":"patient"},"Comment se préparer à un ECG ?",DocumentLLM())
     assert result["ok"]
     assert "vêtements faciles à retirer du haut du corps" in result["answer"]
     assert "crème sur le torse" in result["answer"]
+    assert "ordonnance" in result["answer"]
+    assert "dix minutes avant" in result["answer"]
     assert "indolore" in result["answer"]
     assert "sous-vêtements" not in result["answer"]
     assert "[preparation_ecg.md, Le jour du rendez-vous]" in result["answer"]

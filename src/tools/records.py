@@ -19,12 +19,18 @@ def search_patients(user: dict, query: str = "") -> dict:
         return {"ok": False, "error": "La recherche de patients est réservée au personnel."}
     try:
         args = PatientSearchArgs(query=query)
-        pattern = f"%{args.query.strip()}%"
         with connect() as db:
-            rows = db.execute(
-                "SELECT id,full_name FROM patients WHERE full_name LIKE ? ORDER BY full_name LIMIT 50",
-                (pattern,),
-            ).fetchall()
+            if args.query.strip().isdigit():
+                rows = db.execute(
+                    "SELECT id,full_name FROM patients WHERE id=?",
+                    (int(args.query.strip()),),
+                ).fetchall()
+            else:
+                pattern = f"%{args.query.strip()}%"
+                rows = db.execute(
+                    "SELECT id,full_name FROM patients WHERE full_name LIKE ? ORDER BY full_name LIMIT 50",
+                    (pattern,),
+                ).fetchall()
         return {"ok": True, "items": [dict(row) for row in rows]}
     except ValidationError as exc:
         return {"ok": False, "error": f"Recherche invalide : {exc}"}

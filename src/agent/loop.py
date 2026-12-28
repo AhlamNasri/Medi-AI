@@ -34,7 +34,7 @@ from src.security.safety import (
 
 MAX_AGENT_STEPS = 5
 SOCIAL_ONLY = re.compile(
-    r"\s*(?:bonjour|bonsoir|salut|coucou|merci(?: beaucoup)?|au revoir|"
+    r"\s*(?:bonjour|bonsoir|salut|coucou|hey|hi|hello|merci(?: beaucoup)?|au revoir|"
     r"bonne journée|bonne soirée|ça va|comment allez-vous)[.!?\s]*\s*",
     re.I,
 )
@@ -191,12 +191,96 @@ def _format_patient_search(items: list[dict], role: str) -> str:
     return "\n".join(lines)
 
 
+def _is_doctor_patient_list_request(text: str) -> bool:
+    """Repère une demande claire des patients visibles dans l'agenda médecin."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    return bool(
+        re.match(r"^(?:quels? sont|qui sont|liste|montre|affiche)\b", plain)
+        and re.search(r"\bmes patients\b", plain)
+    )
+
+
+def _is_doctor_agenda_request(text: str) -> bool:
+    """Repère une demande de consultation de l'agenda du médecin."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    return bool(
+        re.match(r"^(?:montre|affiche|liste|quels? sont)", plain)
+        and re.search(r"\b(?:mes rendez vous|mon agenda|mes consultations)\b", plain)
+    )
+
+
+def _explicit_record_patient_id(text: str) -> int | None:
+    """Extrait l'identifiant d'un patient demandé explicitement par un médecin."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    match = re.search(
+        r"\b(?:dossier|resume|resumer)\b.*\bpatient\s+(?:numero\s+|n\s*)?(\d+)\b",
+        plain,
+    )
+    return int(match.group(1)) if match else None
+
+
+def _explicit_patient_search_query(text: str) -> str | None:
+    """Extrait le nom ou l'identifiant d'une recherche patient explicite."""
+    plain = re.sub(r"[^a-z0-9]+", " ", _normalize_intent_text(text)).strip()
+    match = re.match(
+        r"^(?:recherche|cherche|trouve|retrouve)\s+(?:le\s+)?patient(?:e)?\s+(?:numero\s+|n\s+)?(.+)$",
+        plain,
+    )
+    return match.group(1).strip() if match else None
+
+
+def _format_doctor_patient_list(appointments: list[dict]) -> str:
+    """Liste les patients ayant un rendez-vous actif dans l'agenda du médecin."""
+    patients = {
+        int(item["patient_id"]): item["full_name"]
+        for item in appointments
+        if item.get("status") == "active" and item.get("patient_id") and item.get("full_name")
+    }
+    if not patients:
+        return "Aucun patient n'a de rendez-vous actif dans votre agenda."
+    lines = [f"- {name} (patient n° {patient_id})" for patient_id, name in sorted(patients.items(), key=lambda pair: pair[1].casefold())]
+    return "Patients ayant un rendez-vous actif dans votre agenda :\n" + "\n".join(lines)
+
+
 def _format_record_summary(patient_id: int, items: list[dict]) -> str:
     """Présente les notes du dossier sans ajouter de faits cliniques."""
     if not items:
         return "Aucune note trouvée dans ce dossier."
-    notes = [f"- {_format_date(item['date'])} : {item['content']}" for item in items]
-    return f"Synthèse du dossier patient {patient_id} ({len(notes)} notes) :\n" + "\n".join(notes)
+    entries = [f"- {_format_date(item['date'])} : {item['content']}" for item in items]
+    note_count = sum(item.get("kind", "note") == "note" for item in items)
+    report_count = len(items) - note_count
+    counts = f"{note_count} note{'s' if note_count != 1 else ''}"
+    if report_count:
+        counts += f" et {report_count} compte rendu{'s' if report_count != 1 else ''}"
+    return (
+        f"Synthèse du dossier fictif patient {patient_id} ({counts}) "
+        "— détails du plus récent au plus ancien :\n"
+        + "\n".join(entries)
+    )
+
+
+def _format_doctor_agenda(items: list[dict]) -> str:
+    """Présente les rendez-vous actifs à venir du médecin."""
+    now = datetime.now()
+    upcoming = []
+    for item in items:
+        if item.get("status") != "active":
+            continue
+        try:
+            if datetime.fromisoformat(item["start_at"].replace("Z", "+00:00")).replace(tzinfo=None) <= now:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        upcoming.append(item)
+    if not upcoming:
+        return "Vous n’avez aucun rendez-vous actif à venir."
+    lines = ["Vos prochains rendez-vous :"]
+    for item in upcoming:
+        lines.append(
+            f"- {_format_datetime(item['start_at'])} — {item.get('full_name', 'Patient')} "
+            f"({item.get('reason') or 'motif non précisé'}), RDV n° {item['id']}"
+        )
+    return "\n".join(lines)
 
 
 def _rewrite_free_followup(llm, text: str, history: list[dict]) -> str | None:
@@ -448,6 +532,38 @@ def _run_agent(
     safety = safety_response(text, user.get("role"))
     if safety:
         return {"ok": True, "answer": safety}
+
+    if user.get("role") == "medecin" and _is_doctor_agenda_request(text):
+        payload = FUNCTIONS["list_appointments"](user)
+        update_from_tool(context, user, "list_appointments", {}, payload)
+        if not payload.get("ok"):
+            return {"ok": False, "error": payload.get("error", "Impossible de lire votre agenda.")}
+        return {"ok": True, "answer": _format_doctor_agenda(payload.get("items", []))}
+
+    record_patient_id = _explicit_record_patient_id(text)
+    if user.get("role") == "medecin" and record_patient_id is not None:
+        payload = FUNCTIONS["summarize_record"](user, patient_id=record_patient_id)
+        update_from_tool(
+            context, user, "summarize_record", {"patient_id": record_patient_id}, payload
+        )
+        if not payload.get("ok"):
+            return {"ok": False, "error": payload.get("error", "Accès au dossier impossible.")}
+        return {"ok": True, "answer": _format_record_summary(record_patient_id, payload.get("items", []))}
+
+    if user.get("role") == "medecin" and _is_doctor_patient_list_request(text):
+        payload = FUNCTIONS["list_appointments"](user)
+        update_from_tool(context, user, "list_appointments", {}, payload)
+        if not payload.get("ok"):
+            return {"ok": False, "error": payload.get("error", "Impossible de lire votre agenda.")}
+        return {"ok": True, "answer": _format_doctor_patient_list(payload.get("items", []))}
+
+    patient_query = _explicit_patient_search_query(text)
+    if patient_query is not None and user.get("role") in {"medecin", "secretaire"}:
+        payload = FUNCTIONS["search_patients"](user, query=patient_query)
+        update_from_tool(context, user, "search_patients", {"query": patient_query}, payload)
+        if not payload.get("ok"):
+            return {"ok": False, "error": payload.get("error", "La recherche de patient a échoué.")}
+        return {"ok": True, "answer": _format_patient_search(payload.get("items", []), user.get("role", ""))}
 
     if user.get("role") == "secretaire" and _is_patient_reference_followup(text):
         normalized = _normalize_intent_text(text)
