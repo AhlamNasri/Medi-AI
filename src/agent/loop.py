@@ -1023,6 +1023,8 @@ def _run_agent(
             if kind == "availability" and action == "book":
                 reason = _explicit_booking_reason(text, history)
                 slot_id = int(item["slot_id"])
+
+                
                 if reason is None:
                     return {"ok": True, "answer": f"Le créneau désigné est le créneau n° {slot_id} du {item.get('start_at', '')[0:10]} à {item.get('start_at', '')[11:16]}. Quel est le motif du rendez-vous ?"}
                 payload = FUNCTIONS["book_appointment"](user, slot_id=slot_id, reason=reason)
