@@ -145,17 +145,32 @@ else:
     user = st.session_state.user
     st.subheader("Assistant de la clinique")
     st.caption("Posez vos questions ou gérez vos rendez-vous en français.")
+    if user["role"] == "patient":
+        st.caption("Questions fréquentes")
+        book_col, cancel_col = st.columns(2)
+        book_col.button(
+            "Prendre rendez-vous", key="faq_book",
+            on_click=st.session_state.__setitem__, args=("faq_prompt", "Prendre rendez-vous"),
+        )
+        cancel_col.button(
+            "Annuler un rendez-vous", key="faq_cancel",
+            on_click=st.session_state.__setitem__, args=("faq_prompt", "Annuler un rendez-vous"),
+        )
     if "messages" not in st.session_state: st.session_state.messages = []
     for item in st.session_state.messages:
         with st.chat_message(item["role"]): st.markdown(item["content"])
-    prompt = st.chat_input("Posez une question ou demandez un rendez-vous")
+    typed = st.chat_input("Posez une question ou demandez un rendez-vous")
+    prompt = st.session_state.pop("faq_prompt", None) or typed
     if prompt:
         previous_messages = list(st.session_state.messages)
         st.session_state.messages.append({"role":"user","content":prompt})
         with st.chat_message("user"): st.markdown(prompt)
         with st.chat_message("assistant"):
             with st.spinner("Medi AI réfléchit…"):
-                result = run_agent(user, prompt, stream_final=True, history=previous_messages)
+                result = run_agent(
+                    user, prompt, stream_final=True, history=previous_messages,
+                    appointment_state=st.session_state.setdefault("appointment_dialogue", {}),
+                )
                 if result.get("stream"):
                     answer = st.write_stream(result["stream"])
                 else:

@@ -16,11 +16,17 @@ def _finish(answer: str, stream_final: bool) -> dict:
         return {"ok": True, "stream": iter([word + (" " if i < len(words)-1 else "") for i,word in enumerate(words)])}
     return {"ok": True, "answer": answer}
 
-def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None) -> dict:
+def run_agent(user: dict, text: str, llm: LLMClient | None = None, stream_final: bool = False, history: list[dict] | None = None, appointment_state: dict | None = None) -> dict:
     """Exécute une conversation courte et retourne éventuelles confirmations."""
     safety = safety_response(text, user.get("role"))
     if safety:
         return {"ok": True, "answer": safety}
+    if appointment_state is not None:
+        from src.agent.appointment_dialogue import handle_appointment_dialogue
+
+        dialogue = handle_appointment_dialogue(user, text, appointment_state)
+        if dialogue is not None:
+            return dialogue
     record_request = re.search(r"\b(?:résume|résumer|résumé)\b.*\bdossier(?:\s+médical)?\b.*\bpatient\s*(?:(?:numéro|n°|id)\s*)?(\d+)\b", text, re.I)
     if record_request:
         payload = FUNCTIONS["summarize_record"](user, patient_id=int(record_request.group(1)))
