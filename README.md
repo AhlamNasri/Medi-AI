@@ -40,11 +40,29 @@ Le seed ne réinitialise pas les données déjà présentes. Supprimer `data/med
 ## Vérifications
 
 ```powershell
-py -3.11 -m pytest -q
-py -3.11 -m eval.run_eval
+.venv\Scripts\python.exe -m pytest -q tests/
+$env:MEDI_AI_PATIENT_RESULTS = 'eval/results_patient_final.md'
+.venv\Scripts\python.exe -u -m eval.test_patient
+.venv\Scripts\python.exe -u -m eval.test_roles
+$env:MEDI_AI_RAG_RESULTS = 'eval/results_rag_final.md'
+.venv\Scripts\python.exe -u -m eval.run_eval
 ```
 
-L'évaluation écrit les métriques calculées dans `eval/results.md` et les enregistre dans MLflow local (`mlruns/`).
+Les campagnes Ollama utilisent `qwen2.5:3b`. Le parcours patient et les cas secrétaire/médecin travaillent sur des copies temporaires de SQLite. Les rapports sont enregistrés après chaque cas dans `eval/results_patient_final.md`, `eval/results_roles_final.md` et `eval/results_rag_final.md`. L'évaluation RAG sauvegarde d'abord les métriques retrieval, puis ajoute les métriques LLM à la fin. Les métriques sont aussi enregistrées dans MLflow local (`mlruns/`).
+
+Pour relancer les campagnes avec sortie progressive dans PowerShell :
+
+```powershell
+$env:MEDI_AI_PATIENT_RESULTS = 'eval/results_patient_final.md'
+.venv\Scripts\python.exe -u -m eval.test_patient
+.venv\Scripts\python.exe -u -m eval.test_roles
+$env:MEDI_AI_RAG_RESULTS = 'eval/results_rag_final.md'
+.venv\Scripts\python.exe -u -m eval.run_eval
+```
+
+## Dernière vérification mesurée
+
+Le 27 décembre 2026, sur l'environnement local avec Ollama `qwen2.5:3b` : `pytest -q tests/` a réussi avec 142 tests. Le parcours patient a exécuté 80 questions (170 exécutions, 170 réussies) sur des copies de la base. Les campagnes secrétaire/médecin ont réussi 9 cas sur 10 ; « Montre mon agenda » a été routé vers la recherche documentaire au lieu de `list_appointments`. Le RAG a mesuré P@5 0,1429, Recall@5 1,0000, MRR 0,8292, taux de refus hors contexte 0,6250, exactitude des mots-clés de réponse finale 0,8000, citations finales 0,9500 et choix d'outil 0,6667. Voir les rapports d'exécution pour les autres mesures et les détails par cas.
 
 ## Parcours de démonstration
 

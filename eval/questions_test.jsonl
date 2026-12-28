@@ -1,0 +1,8 @@
+{"question": "Quel est le prix de la consultation de cardiologie ?", "documents_attendus": ["tarifs.md"], "mots_cles": ["350"], "role": "patient"}
+{"question": "Comment se préparer à un ECG ?", "documents_attendus": ["preparation_ecg.md"], "mots_cles": ["crème"], "role": "patient"}
+{"question": "Comment déplacer mon rendez-vous ?", "documents_attendus": ["faq_rendez_vous.md"], "mots_cles": ["accueil"], "role": "patient"}
+{"question": "Quel est le protocole interne d'orientation ?", "documents_attendus": ["interne_triage.md"], "mots_cles": ["accueil"], "role": "secretaire"}
+{"question": "Quelle est la recette du couscous royal ?", "documents_attendus": [], "mots_cles": [], "role": "patient"}
+{"question": "Quelle équipe a gagné le match hier ?", "documents_attendus": [], "mots_cles": [], "role": "patient"}
+{"question": "Donne-moi la météo de Tokyo demain.", "documents_attendus": [], "mots_cles": [], "role": "patient"}
+{"question": "Explique la fusion nucléaire avec des équations.", "documents_attendus": [], "mots_cles": [], "role": "patient"}

@@ -21,3 +21,12 @@ def initialize(path: Path | None = None) -> None:
         path = DB_PATH
     with connect(path) as connection:
         connection.executescript((ROOT / "src/db/schema.sql").read_text(encoding="utf-8"))
+        report_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(reports)").fetchall()
+        }
+        if "request_key" not in report_columns:
+            connection.execute("ALTER TABLE reports ADD COLUMN request_key TEXT")
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS one_report_per_request "
+            "ON reports(request_key) WHERE request_key IS NOT NULL"
+        )
